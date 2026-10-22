@@ -375,10 +375,11 @@ All routes are versioned and located under `/api/v1`.
 ## 🚢 Deployment Architecture
 
 ### Current Deployment (Render Free-Tier Optimized)
-To optimize costs while preserving logical code separation, the three backend processes run inside a **single Render Web Service** container:
+To optimize costs while preserving logical code separation, the four backend processes run inside a **single Render Web Service** container:
 * **Express API**
 * **Scheduler Service**
 * **Worker Service**
+* **Notifier Service**
 
 These services are orchestrated concurrently inside the container environment using the `concurrently` package. This allows us to run multiple decoupled backend layers under a single Render free-tier compute instance while maintaining strict logical boundaries in our monorepo codebase.
 
