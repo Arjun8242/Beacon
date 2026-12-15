@@ -13,7 +13,8 @@ export async function drainStaleOutbox(): Promise<number> {
     const rows = await prisma.$queryRaw<{ id: string; monitorId: string; url: string }[]>`
       WITH available AS (
         SELECT id FROM "PendingCheck"
-        WHERE "leaseUntil" IS NULL OR "leaseUntil" <= NOW()
+        WHERE outcome IS NULL AND "publishedAt" IS NULL AND "startedAt" IS NULL
+          AND ("leaseUntil" IS NULL OR "leaseUntil" <= NOW())
         ORDER BY "claimedAt", id
         LIMIT ${env.OUTBOX_BATCH_SIZE}
         FOR UPDATE SKIP LOCKED
@@ -29,7 +30,8 @@ export async function drainStaleOutbox(): Promise<number> {
       checkId: row.id, monitorId: row.monitorId, url: row.url,
     })));
     await prisma.$executeRaw`
-      DELETE FROM "PendingCheck"
+      UPDATE "PendingCheck" SET "publishedAt" = COALESCE("publishedAt", NOW()),
+        "reconcileAfter" = NOW() + INTERVAL '5 minutes', "leaseUntil" = NULL, "leaseToken" = NULL
       WHERE "leaseToken" = ${token} AND "leaseUntil" > NOW()
     `;
     return rows.length;

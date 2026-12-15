@@ -96,7 +96,7 @@ model FailedJob {
 
 /// Transactional outbox for crash-safe monitor check scheduling.
 /// Rows are written in the same DB transaction that claims monitors,
-/// then drained → enqueued to BullMQ → deleted after commit.
+/// Publication and terminal outcomes are retained for reconciliation.
 model PendingCheck {
   id        String   @id @default(uuid())
   monitorId String
@@ -104,5 +104,12 @@ model PendingCheck {
   claimedAt DateTime @default(now())
   leaseToken String?
   leaseUntil DateTime?
+  publishedAt DateTime?
+  startedAt DateTime?
+  completedAt DateTime?
+  outcome String?
+  reconcileAfter DateTime @default(now())
+
+  @@index([outcome, reconcileAfter])
 }
 

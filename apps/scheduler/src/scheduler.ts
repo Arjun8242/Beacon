@@ -1,4 +1,5 @@
 import cron from 'node-cron';
+import { reconcileChecks } from './reconciliation';
 import { prisma } from 'database';
 
 import { drainStaleOutbox } from './outboxDrainer';
@@ -122,7 +123,7 @@ import { drainStaleOutbox } from './outboxDrainer';
 // Uses FOR UPDATE SKIP LOCKED to atomically claim monitors so only one scheduler
 // instance picks up each row. Claimed monitors are written to the PendingCheck
 // outbox table within the same transaction that bumps nextCheckAt. After commit,
-// the outbox is drained → jobs enqueued to BullMQ → outbox rows deleted.
+// jobs are published to BullMQ and their execution records are retained.
 // If the process crashes between commit and enqueue, the outbox drainer
 // (outboxDrainer.ts) picks up stale rows on restart.
 
@@ -190,12 +191,13 @@ async function tick() {
   let totalEnqueued = 0;
 
   try {
+    await reconcileChecks();
     const recovered = await drainStaleOutbox();
     //Atomic claim + outbox write (DB transaction)
     const claimed = await claimAndOutbox();
     totalFound = claimed.length;
 
-    // Drain outbox → enqueue to BullMQ → delete outbox rows
+    // Publish pending checks and retain their execution records.
     totalEnqueued = await drainStaleOutbox();
 
     console.log(JSON.stringify({ event: 'tick_complete', recovered, found: totalFound, enqueued: totalEnqueued }));
