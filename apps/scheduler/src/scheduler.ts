@@ -1,4 +1,4 @@
-import cron from 'node-cron';
+import { env } from './config/env';
 import { reconcileChecks } from './reconciliation';
 import { prisma } from 'database';
 
@@ -142,14 +142,15 @@ interface ClaimedMonitor {
  * bumps their nextCheckAt, and writes outbox rows — all in one transaction.
  * Returns the list of PendingCheck IDs + monitor data for draining.
  */
-async function claimAndOutbox(): Promise<ClaimedMonitor[]> {
+export async function claimAndOutbox(): Promise<ClaimedMonitor[]> {
   const allClaimed: ClaimedMonitor[] = [];
 
   for (let batch = 0; batch < MAX_BATCHES; batch++) {
     // Single raw-SQL transaction: claim → update nextCheckAt → insert outbox
     const claimed = await prisma.$queryRaw<ClaimedMonitor[]>`
       WITH due AS (
-        SELECT id, url, interval
+        SELECT id, url, interval, "nextCheckAt",
+          FLOOR(EXTRACT(EPOCH FROM (NOW() - "nextCheckAt")) / interval)::bigint AS skipped
         FROM "Monitor"
         WHERE "active" = true AND "nextCheckAt" <= NOW()
         ORDER BY "nextCheckAt" ASC
@@ -158,15 +159,24 @@ async function claimAndOutbox(): Promise<ClaimedMonitor[]> {
       ),
       updated AS (
         UPDATE "Monitor" m
-        SET "nextCheckAt" = NOW() + make_interval(secs => due.interval),
+        SET "nextCheckAt" = due."nextCheckAt" + (due.skipped + 1) * make_interval(secs => due.interval),
             "lastCheckedAt" = NOW()
         FROM due
         WHERE m.id = due.id
-        RETURNING m.id AS "monitorId", m.url
+        RETURNING m.id AS "monitorId", m.url, due."nextCheckAt" AS original,
+          due.interval, due.skipped
       )
-      INSERT INTO "PendingCheck" (id, "monitorId", url, "claimedAt")
-      SELECT gen_random_uuid(), "monitorId", url, NOW()
+      INSERT INTO "PendingCheck" (
+        id, "monitorId", url, "claimedAt", "scheduledAt", "intervalSeconds",
+        "missedSlots", outcome, "completedAt"
+      )
+      SELECT gen_random_uuid(), "monitorId", url, NOW(),
+        original + skipped * make_interval(secs => interval), interval, 0, NULL, NULL
       FROM updated
+      UNION ALL
+      SELECT gen_random_uuid(), "monitorId", url, NOW(),
+        original, interval, skipped, 'MISSED', NOW()
+      FROM updated WHERE skipped > 0
       RETURNING id, "monitorId", url;
     `;
 
@@ -208,7 +218,6 @@ async function tick() {
   }
 }
 
-// Run every 30 seconds
-cron.schedule('*/30 * * * * *', tick);
+setInterval(tick, env.SCHEDULER_INTERVAL_MS);
 
-console.log(JSON.stringify({ event: 'scheduler_started' }));
+console.log(JSON.stringify({ event: 'scheduler_started', intervalMs: env.SCHEDULER_INTERVAL_MS }));

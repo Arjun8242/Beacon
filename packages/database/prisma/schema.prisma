@@ -102,6 +102,9 @@ model PendingCheck {
   monitorId String
   url       String
   claimedAt DateTime @default(now())
+  scheduledAt DateTime?
+  intervalSeconds Int?
+  missedSlots BigInt @default(0)
   leaseToken String?
   leaseUntil DateTime?
   publishedAt DateTime?
