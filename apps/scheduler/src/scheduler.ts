@@ -1,6 +1,7 @@
 import cron from 'node-cron';
 import { prisma } from 'database';
-import { addCheckJobsBulk } from 'queue';
+
+import { drainStaleOutbox } from './outboxDrainer';
 
 // ─── Old Implementation (Race-Condition-Prone) ────────────────────────────────
 // The previous implementation used a non-locking `findMany()` to fetch monitors
@@ -178,31 +179,6 @@ async function claimAndOutbox(): Promise<ClaimedMonitor[]> {
   return allClaimed;
 }
 
-/**
- * Drains a list of outbox rows by enqueuing them to BullMQ, then deleting them.
- * Exported so outboxDrainer.ts can also call this for stale rows on startup.
- */
-export async function drainOutbox(rows: ClaimedMonitor[]): Promise<number> {
-  if (rows.length === 0) return 0;
-
-  const payloads = rows.map((row) => ({
-    checkId: row.id,
-    monitorId: row.monitorId,
-    url: row.url,
-  }));
-
-  // Enqueue to BullMQ
-  await addCheckJobsBulk(payloads);
-
-  // Delete outbox rows now that enqueue succeeded
-  const ids = rows.map((r) => r.id);
-  await prisma.pendingCheck.deleteMany({
-    where: { id: { in: ids } },
-  });
-
-  return rows.length;
-}
-
 async function tick() {
   if (isExecuting) {
     console.warn(JSON.stringify({ event: 'tick_skipped', reason: 'Previous tick still running' }));
@@ -214,14 +190,15 @@ async function tick() {
   let totalEnqueued = 0;
 
   try {
+    const recovered = await drainStaleOutbox();
     //Atomic claim + outbox write (DB transaction)
     const claimed = await claimAndOutbox();
     totalFound = claimed.length;
 
     // Drain outbox → enqueue to BullMQ → delete outbox rows
-    totalEnqueued = await drainOutbox(claimed);
+    totalEnqueued = await drainStaleOutbox();
 
-    console.log(JSON.stringify({ event: 'tick_complete', found: totalFound, enqueued: totalEnqueued }));
+    console.log(JSON.stringify({ event: 'tick_complete', recovered, found: totalFound, enqueued: totalEnqueued }));
   } catch (error) {
     console.error(JSON.stringify({ event: 'tick_error', error: (error as Error).message }));
   } finally {

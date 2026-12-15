@@ -102,5 +102,7 @@ model PendingCheck {
   monitorId String
   url       String
   claimedAt DateTime @default(now())
+  leaseToken String?
+  leaseUntil DateTime?
 }
 
