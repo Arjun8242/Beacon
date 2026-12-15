@@ -1,3 +1,4 @@
+import { env } from './config/env';
 import { prisma } from 'database';
 import { CreateMonitorSchema, CreateMonitorDTO, slugify, MonitorStatus } from 'shared';
 
@@ -20,19 +21,16 @@ export async function create(userId: string, data: CreateMonitorDTO) {
   // Validate input (CreateMonitorSchema already applied by validate middleware,
   // but we parse again here so the service is self-contained)
   const parsed = CreateMonitorSchema.parse(data);
-  const slug = slugify(parsed.name); // generated but not yet persisted (schema pending)
+  return prisma.$transaction(async tx => {
+    // Serialize creates for this owner so simultaneous requests cannot claim the same slot.
+    await tx.$queryRaw`SELECT id FROM "User" WHERE id = ${userId} FOR UPDATE`;
+    const count = await tx.monitor.count({ where: { userId } });
+    if (count >= env.MAX_MONITORS_PER_USER) {
+      throw Object.assign(new Error('Monitor limit reached'), { statusCode: 409 });
+    }
 
-  const monitor = await prisma.monitor.create({
-    data: {
-      userId,
-      name: parsed.name,
-      slug,
-      url: parsed.url,
-      interval: parsed.interval,
-    },
-  });
-
-  return monitor;
+    return tx.monitor.create({ data: { ...parsed, userId, slug: slugify(parsed.name) } });
+  }, { isolationLevel: 'ReadCommitted' });
 }
 
 export async function listByUser(userId: string, page: number, limit: number) {
