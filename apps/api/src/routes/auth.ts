@@ -1,3 +1,4 @@
+import { authLimit } from '../rateLimits';
 import { Router } from 'express';
 import { z } from 'zod';
 import { register, login } from '../authService';
@@ -13,7 +14,7 @@ const AuthBody = z.object({
 });
 
 // POST /api/v1/auth/register
-router.post('/register', validate(AuthBody), async (req, res, next) => {
+router.post('/register', authLimit, validate(AuthBody), async (req, res, next) => {
   try {
     const { email, password } = req.body as z.infer<typeof AuthBody>;
     const result = await register(email, password);
@@ -24,7 +25,7 @@ router.post('/register', validate(AuthBody), async (req, res, next) => {
 });
 
 // POST /api/v1/auth/login
-router.post('/login', validate(AuthBody), async (req, res, next) => {
+router.post('/login', authLimit, validate(AuthBody), async (req, res, next) => {
   try {
     const { email, password } = req.body as z.infer<typeof AuthBody>;
     const result = await login(email, password);

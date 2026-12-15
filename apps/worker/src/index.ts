@@ -9,10 +9,10 @@ process.on('uncaughtException', (err) => {
 });
 
 import './config/env';
-import { Worker } from 'bullmq';
+import { Worker, UnrecoverableError } from 'bullmq';
 import { redisConnection, QUEUE_NAMES } from 'queue';
 import { prisma } from 'database';
-import type { MonitorCheckJob } from 'shared';
+import { MonitorCheckJobSchema, type MonitorCheckJob } from 'shared';
 import { env } from './config/env';
 import { runCheck } from './processor/checkRunner';
 import { persistResult } from './processor/resultPersist';
@@ -21,7 +21,9 @@ import { detectIncident } from './processor/incidentDetect';
 const worker = new Worker<MonitorCheckJob>(
   QUEUE_NAMES.MONITOR_CHECKS,
   async (job) => {
-    const { monitorId, url } = job.data;
+    const parsed = MonitorCheckJobSchema.safeParse(job.data);
+    if (!parsed.success) throw new UnrecoverableError('Invalid monitor check payload');
+    const { monitorId, url } = parsed.data;
 
     const result = await runCheck(url);
     await persistResult({ monitorId, ...result });
@@ -46,15 +48,15 @@ worker.on('failed', async (job, err) => {
   const maxAttempts = job?.opts?.attempts ?? 3;
   const attemptsMade = job?.attemptsMade ?? 0;
 
-  if (job && attemptsMade >= maxAttempts) {
+  if (job && (err instanceof UnrecoverableError || attemptsMade >= maxAttempts)) {
     console.error(JSON.stringify({ event: 'job_dead_letter', jobId: job.id, monitorId: job.data?.monitorId, attemptsMade, error: err.message }));
     try {
       await prisma.failedJob.create({
         data: {
           jobType: 'MONITOR_CHECK',
-          monitorId: job.data?.monitorId ?? null,
+          monitorId: typeof job.data?.monitorId === 'string' ? job.data.monitorId : null,
           jobId: job.id ?? null,
-          payload: job.data as any,
+          payload: job.data ?? {},
           errorMessage: err.message,
           attemptsMade,
           failedAt: new Date(),

@@ -1,4 +1,5 @@
 import { CheckStatus, FailureReason, httpFailureReason } from 'shared';
+import { probeStatus } from './probeStatus';
 import { env } from '../config/env';
 
 export type CheckResult = {
@@ -17,8 +18,7 @@ function classifyError(err: unknown): { reason: FailureReason; message: string }
     return { reason: FailureReason.TIMEOUT, message: 'Request timeout' };
   }
 
-  // Node fetch wraps network errors in a TypeError with a .cause
-  const code = error.code || (error.cause as any)?.code;
+  const code = error.code || error.cause?.code;
 
   if (code === 'ENOTFOUND') {
     return { reason: FailureReason.DNS_FAILURE, message: 'DNS lookup failed' };
@@ -50,11 +50,7 @@ export async function runCheck(url: string): Promise<CheckResult> {
   let failureReason: FailureReason | null = null;
 
   try {
-    const response = await fetch(url, {
-      signal: AbortSignal.timeout(env.DEFAULT_TIMEOUT),
-    });
-
-    statusCode = response.status;
+    statusCode = await probeStatus(url, AbortSignal.timeout(env.DEFAULT_TIMEOUT));
 
     if (statusCode >= 500) {
       checkStatus = CheckStatus.DOWN;

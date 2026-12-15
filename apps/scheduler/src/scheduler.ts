@@ -186,6 +186,7 @@ export async function drainOutbox(rows: ClaimedMonitor[]): Promise<number> {
   if (rows.length === 0) return 0;
 
   const payloads = rows.map((row) => ({
+    checkId: row.id,
     monitorId: row.monitorId,
     url: row.url,
   }));

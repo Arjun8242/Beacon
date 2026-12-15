@@ -11,12 +11,14 @@ vi.mock('database', () => ({
       update: vi.fn(),
       delete: vi.fn(),
     },
-    $transaction: vi.fn(async (args) => Promise.all(args)),
+    $queryRaw: vi.fn(),
+    $transaction: vi.fn(async args => typeof args === 'function' ? args(prisma) : Promise.all(args)),
   },
 }));
 
 vi.mock('../../apps/api/src/config/env', () => ({
   env: {
+    MAX_MONITORS_PER_USER: 2,
     JWT_SECRET: 'test-secret',
   },
 }));
@@ -96,6 +98,17 @@ describe('monitor routes', () => {
     expect(response.status).toBe(201);
     const body = await response.json() as any;
     expect(body.monitor.id).toBe('mon-1');
+  });
+
+  it('rejects a create at the owner quota', async () => {
+    vi.mocked(prisma.monitor.count).mockResolvedValueOnce(2);
+    const response = await request('/api/v1/monitors', {
+      method: 'POST',
+      body: JSON.stringify({ name: 'Extra', url: 'https://example.com' }),
+    });
+    expect(response.status).toBe(409);
+    expect(prisma.monitor.count).toHaveBeenCalledWith({ where: { userId: 'user-1' } });
+    expect(prisma.monitor.create).not.toHaveBeenCalled();
   });
 
   it('lists monitors for current user', async () => {

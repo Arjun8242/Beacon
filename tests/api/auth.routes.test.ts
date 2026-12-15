@@ -16,6 +16,7 @@ vi.mock('../../apps/api/src/config/env', () => ({
     DATABASE_URL: 'postgresql://localhost:5432/test',
     JWT_SECRET: 'test-secret',
     BCRYPT_COST: 1,
+    AUTH_REQUESTS_PER_MINUTE: 20,
     API_PORT: 3001,
   },
 }));
@@ -160,6 +161,25 @@ describe('auth routes', () => {
 
     expect(response.status).toBe(409);
     expect(await response.json()).toEqual({ error: 'Email already in use' });
+  });
+
+  it('returns the same conflict when another registration wins the insert race', async () => {
+    vi.mocked(prisma.user.findUnique).mockResolvedValueOnce(null);
+    vi.mocked(prisma.user.create).mockRejectedValueOnce({ code: 'P2002' });
+    const response = await request('/api/v1/auth/register', {
+      method: 'POST',
+      body: JSON.stringify({ email: 'race@example.com', password: 'password123' }),
+    });
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({ error: 'Email already in use' });
+  });
+
+  it('preserves other registration failures', async () => {
+    vi.mocked(prisma.user.findUnique).mockResolvedValueOnce(null);
+    const failure = new Error('Database unavailable');
+    vi.mocked(prisma.user.create).mockRejectedValueOnce(failure);
+    const { register } = await import('../../apps/api/src/authService');
+    await expect(register('race@example.com', 'password123')).rejects.toBe(failure);
   });
 
   it('logs in an existing user', async () => {
