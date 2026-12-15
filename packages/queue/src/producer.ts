@@ -31,7 +31,7 @@ export const alertQueue = new Queue<AlertNotificationJob>(QUEUE_NAMES.ALERT_NOTI
 
 export async function addCheckJob(payload: MonitorCheckJob) {
   return monitorQueue.add('check', payload, {
-    jobId: payload.monitorId,
+    jobId: payload.checkId ?? payload.monitorId,
   });
 }
 
@@ -40,7 +40,7 @@ export async function addCheckJobsBulk(payloads: MonitorCheckJob[]) {
     name: 'check',
     data: payload,
     opts: {
-      jobId: payload.monitorId,
+      jobId: payload.checkId ?? payload.monitorId,
     },
   }));
   return monitorQueue.addBulk(jobs);

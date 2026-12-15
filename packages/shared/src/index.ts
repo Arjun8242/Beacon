@@ -78,6 +78,7 @@ export const CreateMonitorSchema = z.object({
 export type CreateMonitorDTO = z.infer<typeof CreateMonitorSchema>;//reads the CreateMonitorSchema and generates the CreateMonitorDTO interference type from it
 
 export const MonitorCheckJobSchema = z.object({
+  checkId: z.string().uuid().optional(),
   monitorId: z.string().min(1),
   url: z.string().url().regex(/^https?:\/\//i),
 });
