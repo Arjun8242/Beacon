@@ -10,7 +10,7 @@ export async function drainStaleOutbox(): Promise<number> {
   draining = true;
   const token = randomUUID();
   try {
-    const rows = await prisma.$queryRaw<{ id: string; monitorId: string; url: string }[]>`
+    const rows = await prisma.$queryRaw<{ id: string; monitorId: string; url: string; ageMs: number }[]>`
       WITH available AS (
         SELECT id FROM "PendingCheck"
         WHERE outcome IS NULL AND "publishedAt" IS NULL AND "startedAt" IS NULL
@@ -20,21 +20,27 @@ export async function drainStaleOutbox(): Promise<number> {
         FOR UPDATE SKIP LOCKED
       )
       UPDATE "PendingCheck" p
-      SET "leaseToken" = ${token}, "leaseUntil" = NOW() + INTERVAL '60 seconds'
+      SET "leaseToken" = ${token}, "leaseUntil" = NOW() + (60 + random() * 30) * INTERVAL '1 second'
       FROM available WHERE p.id = available.id
-      RETURNING p.id, p."monitorId", p.url
+      RETURNING p.id, p."monitorId", p.url,
+        EXTRACT(EPOCH FROM (NOW() - p."claimedAt"))::double precision * 1000 AS "ageMs"
     `;
     if (!rows.length) return 0;
 
+    console.log(JSON.stringify({
+      event: 'outbox_batch_claimed',
+      count: rows.length,
+      oldestClaimedAgeMs: Math.max(0, ...rows.map(row => row.ageMs)),
+    }));
     await addCheckJobsBulk(rows.map(row => ({
       checkId: row.id, monitorId: row.monitorId, url: row.url,
     })));
-    await prisma.$executeRaw`
+    const acknowledged = await prisma.$executeRaw`
       UPDATE "PendingCheck" SET "publishedAt" = COALESCE("publishedAt", NOW()),
         "reconcileAfter" = NOW() + INTERVAL '5 minutes', "leaseUntil" = NULL, "leaseToken" = NULL
       WHERE "leaseToken" = ${token} AND "leaseUntil" > NOW()
     `;
-    return rows.length;
+    return acknowledged;
   } catch (error) {
     // Expired claims become available again after a publish or acknowledgement failure.
     console.error(JSON.stringify({ event: 'outbox_drain_error', error: (error as Error).message }));

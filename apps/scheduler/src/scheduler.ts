@@ -159,8 +159,7 @@ export async function claimAndOutbox(): Promise<ClaimedMonitor[]> {
       ),
       updated AS (
         UPDATE "Monitor" m
-        SET "nextCheckAt" = due."nextCheckAt" + (due.skipped + 1) * make_interval(secs => due.interval),
-            "lastCheckedAt" = NOW()
+        SET "nextCheckAt" = due."nextCheckAt" + (due.skipped + 1) * make_interval(secs => due.interval)
         FROM due
         WHERE m.id = due.id
         RETURNING m.id AS "monitorId", m.url, due."nextCheckAt" AS original,
@@ -202,7 +201,6 @@ async function tick() {
 
   try {
     await reconcileChecks();
-    const recovered = await drainStaleOutbox();
     //Atomic claim + outbox write (DB transaction)
     const claimed = await claimAndOutbox();
     totalFound = claimed.length;
@@ -210,7 +208,7 @@ async function tick() {
     // Publish pending checks and retain their execution records.
     totalEnqueued = await drainStaleOutbox();
 
-    console.log(JSON.stringify({ event: 'tick_complete', recovered, found: totalFound, enqueued: totalEnqueued }));
+    console.log(JSON.stringify({ event: 'tick_complete', found: totalFound, enqueued: totalEnqueued }));
   } catch (error) {
     console.error(JSON.stringify({ event: 'tick_error', error: (error as Error).message }));
   } finally {

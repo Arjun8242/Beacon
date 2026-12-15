@@ -5,10 +5,13 @@ vi.mock('queue', () => ({ addCheckJobsBulk: mocks.publish }));
 vi.mock('../apps/scheduler/src/config/env', () => ({ env: { OUTBOX_BATCH_SIZE: 100 } }));
 import { drainStaleOutbox } from '../apps/scheduler/src/outboxDrainer';
 
-beforeEach(() => vi.resetAllMocks());
+beforeEach(() => {
+  vi.resetAllMocks();
+  mocks.acknowledge.mockResolvedValue(1);
+});
 
 it('keeps a failed publication available for recovery', async () => {
-  mocks.claim.mockResolvedValue([{ id: 'check', monitorId: 'monitor', url: 'https://example.com' }]);
+  mocks.claim.mockResolvedValue([{ id: 'check', monitorId: 'monitor', url: 'https://example.com', ageMs: 1000 }]);
   mocks.publish.mockRejectedValueOnce(new Error('Redis unavailable'));
   const log = vi.spyOn(console, 'error').mockImplementation(() => {});
   try {

@@ -23,13 +23,14 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-it('ticks at the configured millisecond interval', async () => {
+it('ticks at the configured interval and drains one batch per tick', async () => {
   await vi.advanceTimersByTimeAsync(1249);
   expect(mocks.reconcile).not.toHaveBeenCalled();
   await vi.advanceTimersByTimeAsync(1);
   expect(mocks.reconcile).toHaveBeenCalledTimes(1);
   await vi.advanceTimersByTimeAsync(1250);
   expect(mocks.reconcile).toHaveBeenCalledTimes(2);
+  expect(mocks.drain).toHaveBeenCalledTimes(2);
 });
 
 it('waits for a running tick and resumes on a later interval', async () => {
@@ -40,11 +41,13 @@ it('waits for a running tick and resumes on a later interval', async () => {
   finish();
   await vi.advanceTimersByTimeAsync(1250);
   expect(mocks.reconcile).toHaveBeenCalledTimes(2);
+  expect(mocks.drain).toHaveBeenCalledTimes(2);
 });
 
 it('resumes after a failed tick', async () => {
   mocks.reconcile.mockRejectedValueOnce(new Error('Database unavailable'));
   await vi.advanceTimersByTimeAsync(2500);
   expect(mocks.reconcile).toHaveBeenCalledTimes(2);
+  expect(mocks.drain).toHaveBeenCalledTimes(1);
   expect(mocks.claim).toHaveBeenCalledTimes(1);
 });
