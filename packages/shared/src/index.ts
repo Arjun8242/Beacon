@@ -77,21 +77,23 @@ export const CreateMonitorSchema = z.object({
 
 export type CreateMonitorDTO = z.infer<typeof CreateMonitorSchema>;//reads the CreateMonitorSchema and generates the CreateMonitorDTO interference type from it
 
-export type MonitorCheckJob = {
-  monitorId: string;
-  url: string;
-};
+export const MonitorCheckJobSchema = z.object({
+  monitorId: z.string().min(1),
+  url: z.string().url().regex(/^https?:\/\//i),
+});
+export type MonitorCheckJob = z.infer<typeof MonitorCheckJobSchema>;
 
-export type AlertNotificationJob = {
-  incidentId: string;
-  monitorId: string;
-  monitorName: string;
-  url: string;
-  eventType: 'OPEN' | 'RESOLVED';
-  startedAt: Date | string;
-  resolvedAt?: Date | string;
-};
-
+const jobDate = z.union([z.date(), z.string().datetime({ offset: true })]);
+export const AlertNotificationJobSchema = z.object({
+  incidentId: z.string().min(1),
+  monitorId: z.string().min(1),
+  monitorName: z.string().min(1),
+  url: z.string().url().regex(/^https?:\/\//i),
+  eventType: z.enum(['OPEN', 'RESOLVED']),
+  startedAt: jobDate,
+  resolvedAt: jobDate.optional(),
+});
+export type AlertNotificationJob = z.infer<typeof AlertNotificationJobSchema>;
 export type StatusResult = {
   checkStatus: CheckStatus;
   failureReason: FailureReason | null;

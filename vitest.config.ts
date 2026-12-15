@@ -24,6 +24,7 @@ export default defineConfig({
 
   resolve: {
     alias: {
+      bullmq: path.resolve(__dirname, 'apps/notifier/node_modules/bullmq/dist/cjs/index.js'),
       // Map bare workspace package names to their TypeScript source
       shared:   path.resolve(__dirname, 'packages/shared/src/index.ts'),
       database: path.resolve(__dirname, 'packages/database/src/index.ts'),

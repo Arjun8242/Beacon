@@ -1,7 +1,7 @@
-import { Worker, Job } from 'bullmq';
+import { Worker, Job, UnrecoverableError } from 'bullmq';
 import { redisConnection, QUEUE_NAMES } from 'queue';
 import { prisma } from 'database';
-import type { AlertNotificationJob } from 'shared';
+import { AlertNotificationJobSchema, type AlertNotificationJob } from 'shared';
 import { processAlertJob } from './processors/alertProcessor';
 
 export { processAlertJob };
@@ -20,7 +20,7 @@ export async function handleFailedJob(
   const maxAttempts = job.opts?.attempts ?? 3;
   const attemptsMade = job.attemptsMade ?? 0;
 
-  if (attemptsMade >= maxAttempts) {
+  if (err instanceof UnrecoverableError || attemptsMade >= maxAttempts) {
     // Dead letter: final retry exhausted
     console.error(
       JSON.stringify({
@@ -37,9 +37,9 @@ export async function handleFailedJob(
       await prisma.failedJob.create({
         data: {
           jobType: 'EMAIL_NOTIFICATION',
-          monitorId: job.data?.monitorId ?? null,
+          monitorId: typeof job.data?.monitorId === 'string' ? job.data.monitorId : null,
           jobId: job.id ?? null,
-          payload: job.data as any,
+          payload: job.data ?? {},
           errorMessage: err.message,
           attemptsMade,
           failedAt: new Date(),
@@ -67,7 +67,9 @@ export function createAlertConsumer(): Worker<AlertNotificationJob> {
   const worker = new Worker<AlertNotificationJob>(
     QUEUE_NAMES.ALERT_NOTIFICATIONS,
     async (job: Job<AlertNotificationJob>) => {
-      await processAlertJob(job.data);
+      const parsed = AlertNotificationJobSchema.safeParse(job.data);
+      if (!parsed.success) throw new UnrecoverableError('Invalid alert notification payload');
+      await processAlertJob(parsed.data);
     },
     {
       connection: redisConnection,

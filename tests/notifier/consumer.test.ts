@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
+const queueMock = vi.hoisted(() => ({ Worker: vi.fn(), UnrecoverableError: class extends Error {} }));
 const mockFailedJobCreate = vi.fn().mockResolvedValue({ id: 'fj-1' });
 
 vi.mock('database', () => ({
@@ -34,11 +35,12 @@ vi.mock('../../apps/notifier/src/channels/email', () => ({
 }));
 
 vi.mock('bullmq', () => ({
-  Worker: vi.fn().mockImplementation((name: string) => ({
+  UnrecoverableError: queueMock.UnrecoverableError,
+  Worker: queueMock.Worker.mockImplementation(function (name: string) { return ({
     name,
     on: vi.fn(),
     close: vi.fn().mockResolvedValue(undefined),
-  })),
+  }); }),
 }));
 
 import { processAlertJob, handleFailedJob, createAlertConsumer } from '../../apps/notifier/src/consumer';
@@ -169,4 +171,21 @@ describe('handleFailedJob', () => {
 
     spyError.mockRestore();
   });
+});
+
+it('rejects invalid queued alerts before email delivery and dead-letters immediately', async () => {
+  vi.clearAllMocks();
+  const { Worker, UnrecoverableError } = queueMock;
+  createAlertConsumer();
+  const processor = vi.mocked(Worker).mock.calls.at(-1)![1] as (job: unknown) => Promise<void>;
+  const job = { id: 'invalid', data: { monitorId: 123 }, attemptsMade: 1, opts: { attempts: 3 } };
+  await expect(processor(job)).rejects.toBeInstanceOf(UnrecoverableError);
+  expect(sendEmail).not.toHaveBeenCalled();
+  const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+  try {
+    await handleFailedJob(job, new UnrecoverableError('Invalid alert notification payload'));
+    expect(mockFailedJobCreate).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ monitorId: null, attemptsMade: 1 }),
+    }));
+  } finally { log.mockRestore(); }
 });
