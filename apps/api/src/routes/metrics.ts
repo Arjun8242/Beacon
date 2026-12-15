@@ -1,3 +1,4 @@
+import { userReadLimit } from '../rateLimits';
 import { Router } from 'express';
 import { authenticate } from '../authenticate';
 import * as metricsService from '../metricsService';
@@ -5,7 +6,7 @@ import * as metricsService from '../metricsService';
 const router = Router({ mergeParams: true });
 
 // All metrics routes require authentication
-router.use(authenticate);
+router.use(authenticate, userReadLimit);
 
 type Window = '24h' | '7d' | '30d';
 const VALID_WINDOWS: Window[] = ['24h', '7d', '30d'];
