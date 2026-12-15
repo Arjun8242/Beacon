@@ -17,6 +17,11 @@ export async function register(email: string, password: string) {
   const user = await prisma.user.create({
     data: { email, passwordHash },
     select: { id: true, email: true, createdAt: true },
+  }).catch((err: unknown) => {
+    if (typeof err === 'object' && err !== null && 'code' in err && err.code === 'P2002') {
+      throw Object.assign(new Error('Email already in use'), { statusCode: 409 });
+    }
+    throw err;
   });
 
   return { token: signToken(user.id), user };
