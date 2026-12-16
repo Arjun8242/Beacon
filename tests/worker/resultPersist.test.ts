@@ -1,7 +1,11 @@
 import { beforeEach, expect, it, vi } from 'vitest';
 import { CheckStatus } from 'shared';
 const mocks = vi.hoisted(() => ({ create: vi.fn(), update: vi.fn() }));
-vi.mock('database', () => ({ prisma: { check: { create: mocks.create }, monitor: { update: mocks.update } } }));
+vi.mock('database', () => ({ prisma: {
+  $transaction: async (run: (tx: unknown) => Promise<unknown>) => run({
+    check: { create: mocks.create }, monitor: { update: mocks.update },
+  }),
+} }));
 import { persistResult } from '../../apps/worker/src/processor/resultPersist';
 
 beforeEach(() => vi.resetAllMocks());

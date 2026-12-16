@@ -284,3 +284,65 @@ test('keeps publication bounded with a large pending backlog', { timeout: 120000
   assert.equal(await monitorQueue.getWaitingCount(), 2);
   assert.equal(await prisma.pendingCheck.count({ where: { publishedAt: null } }), 4998);
 });
+
+async function withMonitor(run) {
+  const user = await prisma.user.create({ data: {
+    email: randomUUID() + '@example.test', passwordHash: 'unused',
+  } });
+  try {
+    const monitor = await prisma.monitor.create({ data: {
+      userId: user.id, name: 'Persistence test', slug: randomUUID(),
+      url: 'https://controlled.example.test', active: false,
+    } });
+    const { persistResult } = require('../../apps/worker/dist/processor/resultPersist.js');
+    await run(monitor, result => persistResult({
+      monitorId: monitor.id, checkStatus: 'UP', statusCode: 200,
+      responseTime: 10, error: null, failureReason: null, ...result,
+    }));
+  } finally {
+    await prisma.user.delete({ where: { id: user.id } });
+  }
+}
+
+test('persists a check and its monitor snapshot together', async () => {
+  await withMonitor(async (monitor, persist) => {
+    await persist({});
+    const check = await prisma.check.findFirstOrThrow({ where: { monitorId: monitor.id } });
+    const saved = await prisma.monitor.findUniqueOrThrow({ where: { id: monitor.id } });
+    assert.equal(saved.status, 'UP');
+    assert.equal(saved.latestResponseTime, 10);
+    assert.deepEqual(saved.lastCheckedAt, check.checkedAt);
+  });
+});
+
+test('rolls back the check when updating its monitor fails', async () => {
+  await withMonitor(async (monitor, persist) => {
+    await prisma.$executeRawUnsafe(`ALTER TABLE "Monitor" ADD CONSTRAINT reject_test_update CHECK ("latestResponseTime" IS DISTINCT FROM 123456)`);
+    try {
+      await assert.rejects(persist({ responseTime: 123456 }));
+      assert.equal(await prisma.check.count({ where: { monitorId: monitor.id } }), 0);
+      const saved = await prisma.monitor.findUniqueOrThrow({ where: { id: monitor.id } });
+      assert.equal(saved.status, 'PENDING');
+      assert.equal(saved.lastCheckedAt, null);
+      assert.equal(saved.latestResponseTime, null);
+    } finally {
+      await prisma.$executeRawUnsafe('ALTER TABLE "Monitor" DROP CONSTRAINT reject_test_update');
+    }
+  });
+});
+
+test('concurrent results retain both checks and a coherent monitor snapshot', async () => {
+  await withMonitor(async (monitor, persist) => {
+    await Promise.all([
+      persist({ checkStatus: 'UP', responseTime: 10 }),
+      persist({ checkStatus: 'DOWN', statusCode: 503, responseTime: 20 }),
+    ]);
+    const checks = await prisma.check.findMany({ where: { monitorId: monitor.id } });
+    assert.equal(checks.length, 2);
+    assert.deepEqual(checks.map(check => check.status).sort(), ['DOWN', 'UP']);
+    const saved = await prisma.monitor.findUniqueOrThrow({ where: { id: monitor.id } });
+    const matching = checks.find(check => check.status === saved.status);
+    assert.equal(saved.latestResponseTime, matching.responseTime);
+    assert.deepEqual(saved.lastCheckedAt, matching.checkedAt);
+  });
+});
