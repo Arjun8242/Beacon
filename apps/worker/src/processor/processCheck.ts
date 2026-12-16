@@ -1,0 +1,29 @@
+import { UnrecoverableError, type Job } from 'bullmq';
+import { prisma } from 'database';
+import { redisConnection } from 'queue';
+import { MonitorCheckJobSchema, type MonitorCheckJob } from 'shared';
+import { startExecution } from './execution';
+import { runCheck } from './checkRunner';
+import { persistResult } from './resultPersist';
+
+type CheckJob = Pick<Job<MonitorCheckJob>, 'id' | 'data'>;
+
+export async function processCheck(job: CheckJob, probe = runCheck): Promise<void> {
+  const parsed = MonitorCheckJobSchema.safeParse(job.data);
+  if (!parsed.success) throw new UnrecoverableError('Invalid monitor check payload');
+  const { checkId, monitorId, url } = parsed.data;
+  if (!checkId && !job.id) throw new UnrecoverableError('Missing check execution identity');
+  const executionId = checkId ?? `legacy:${job.id}`;
+  const existing = await prisma.check.findUnique({ where: { executionId }, select: { monitorId: true } });
+  if (existing && existing.monitorId !== monitorId) throw new UnrecoverableError('Execution monitor mismatch');
+  if (!existing && (!checkId || await startExecution(checkId))) {
+    const result = await probe(url);
+    const inserted = await persistResult({ executionId, monitorId, ...result });
+    if (inserted) console.log(JSON.stringify({
+      event: 'check_complete', executionId, monitorId, status: result.checkStatus,
+      statusCode: result.statusCode, responseTime: result.responseTime, failureReason: result.failureReason,
+    }));
+  }
+  // Invalidation is safe to repeat and cannot overwrite a newer cached status.
+  await redisConnection.del(`status:${monitorId}`, `failures:${monitorId}`);
+}

@@ -1,151 +1,52 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { beforeEach, expect, it, vi } from 'vitest';
+import type { Prisma } from 'database';
+import { CheckStatus } from 'shared';
 import { detectIncident } from '../../apps/worker/src/processor/incidentDetect';
-import { CheckStatus, CONFIRM_DOWN_THRESHOLD } from 'shared';
-import { prisma } from 'database';
-import { addAlertNotificationJob } from 'queue';
-import { incrementFailures, resetFailures } from '../../apps/worker/src/cache/failureCounter';
-import { setStatusCache } from '../../apps/worker/src/cache/statusCache';
 
-vi.mock('database', () => ({
-  prisma: {
-    incident: {
-      findFirst: vi.fn(),
-      create: vi.fn(),
-      update: vi.fn(),
-    },
-  },
-}));
+const incident = { findFirst: vi.fn(), create: vi.fn(), update: vi.fn() };
+const tx = { incident } as unknown as Prisma.TransactionClient;
+const params = { monitorId: 'monitor', checkStatus: CheckStatus.DOWN, failureReason: null, failureCount: 3 };
+const open = { id: 'incident', monitorId: 'monitor', startedAt: new Date('2026-12-17T00:00:00Z'),
+  monitor: { name: 'Service', url: 'https://example.test' } };
 
-vi.mock('queue', () => ({
-  addAlertNotificationJob: vi.fn(),
-}));
+beforeEach(() => vi.resetAllMocks());
 
-vi.mock('../../apps/worker/src/cache/failureCounter', () => ({
-  incrementFailures: vi.fn(),
-  resetFailures: vi.fn(),
-}));
+it.each([1, 2])('does not open an incident after %i failures', async failureCount => {
+  expect(await detectIncident(tx, { ...params, failureCount })).toBeNull();
+  expect(incident.create).not.toHaveBeenCalled();
+});
 
-vi.mock('../../apps/worker/src/cache/statusCache', () => ({
-  setStatusCache: vi.fn(),
-}));
-
-describe('detectIncident', () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
+it('opens an incident and returns its notification intent at the threshold', async () => {
+  incident.findFirst.mockResolvedValue(null);
+  incident.create.mockResolvedValue(open);
+  expect(await detectIncident(tx, params)).toEqual({
+    incidentId: 'incident', monitorId: 'monitor', monitorName: 'Service', url: 'https://example.test',
+    eventType: 'OPEN', startedAt: open.startedAt,
   });
+});
 
-  it('should always update the status cache', async () => {
-    await detectIncident({ monitorId: 'm1', checkStatus: CheckStatus.UP, failureReason: null });
-    expect(setStatusCache).toHaveBeenCalledWith('m1', CheckStatus.UP);
+it('does not open or notify again while an incident exists', async () => {
+  incident.findFirst.mockResolvedValue(open);
+  expect(await detectIncident(tx, params)).toBeNull();
+  expect(incident.create).not.toHaveBeenCalled();
+});
 
-    await detectIncident({ monitorId: 'm1', checkStatus: CheckStatus.DOWN, failureReason: null });
-    expect(setStatusCache).toHaveBeenCalledWith('m1', CheckStatus.DOWN);
-  });
+it('does nothing on recovery without an open incident', async () => {
+  incident.findFirst.mockResolvedValue(null);
+  expect(await detectIncident(tx, { ...params, checkStatus: CheckStatus.UP, failureCount: 0 })).toBeNull();
+  expect(incident.update).not.toHaveBeenCalled();
+});
 
-  describe('when status is UP', () => {
-    it('should reset failure counter', async () => {
-      vi.mocked(prisma.incident.findFirst).mockResolvedValue(null);
-      await detectIncident({ monitorId: 'm1', checkStatus: CheckStatus.UP, failureReason: null });
-      expect(resetFailures).toHaveBeenCalledWith('m1');
+it('resolves the incident and returns its recovery notification intent', async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date('2026-12-17T00:01:00Z'));
+  try {
+    incident.findFirst.mockResolvedValue(open);
+    expect(await detectIncident(tx, { ...params, checkStatus: CheckStatus.UP, failureCount: 0 })).toEqual({
+      incidentId: 'incident', monitorId: 'monitor', monitorName: 'Service', url: 'https://example.test',
+      eventType: 'RESOLVED', startedAt: open.startedAt, resolvedAt: new Date(),
     });
-
-    it('should not update database if no open incident exists', async () => {
-      vi.mocked(prisma.incident.findFirst).mockResolvedValue(null);
-      await detectIncident({ monitorId: 'm1', checkStatus: CheckStatus.UP, failureReason: null });
-      expect(prisma.incident.findFirst).toHaveBeenCalledWith({
-        where: { monitorId: 'm1', resolvedAt: null },
-        include: { monitor: true },
-      });
-      expect(prisma.incident.update).not.toHaveBeenCalled();
-      expect(addAlertNotificationJob).not.toHaveBeenCalled();
-    });
-
-    it('should resolve open incident if one exists and enqueue RESOLVED notification', async () => {
-      const now = Date.now();
-      const startedAt = new Date(now - 60000); // 60 seconds ago
-      vi.mocked(prisma.incident.findFirst).mockResolvedValue({
-        id: 'inc1',
-        monitorId: 'm1',
-        startedAt,
-        monitor: { name: 'My Service', url: 'https://example.com' },
-      } as any);
-
-      await detectIncident({ monitorId: 'm1', checkStatus: CheckStatus.UP, failureReason: null });
-      
-      expect(prisma.incident.update).toHaveBeenCalledWith(expect.objectContaining({
-        where: { id: 'inc1' },
-        data: expect.objectContaining({
-          durationSeconds: 60,
-        }),
-      }));
-
-      expect(addAlertNotificationJob).toHaveBeenCalledWith(expect.objectContaining({
-        incidentId: 'inc1',
-        monitorId: 'm1',
-        monitorName: 'My Service',
-        url: 'https://example.com',
-        eventType: 'RESOLVED',
-        startedAt,
-      }));
-    });
-  });
-
-  describe('when status is non-UP', () => {
-    it('should not enqueue notification on HEALTHY -> DETECTING transition (failure count 1 below threshold)', async () => {
-      vi.mocked(incrementFailures).mockResolvedValue(1);
-      await detectIncident({ monitorId: 'm1', checkStatus: CheckStatus.DOWN, failureReason: null });
-      expect(incrementFailures).toHaveBeenCalledWith('m1');
-      expect(prisma.incident.findFirst).not.toHaveBeenCalled();
-      expect(addAlertNotificationJob).not.toHaveBeenCalled();
-    });
-
-    it('should not enqueue notification on intermediate DETECTING -> DETECTING transition (failure count below threshold)', async () => {
-      vi.mocked(incrementFailures).mockResolvedValue(CONFIRM_DOWN_THRESHOLD - 1);
-      await detectIncident({ monitorId: 'm1', checkStatus: CheckStatus.DOWN, failureReason: null });
-      expect(prisma.incident.create).not.toHaveBeenCalled();
-      expect(addAlertNotificationJob).not.toHaveBeenCalled();
-    });
-
-
-    it('should create incident and enqueue OPEN notification if threshold reached and no open incident', async () => {
-      const startedAt = new Date();
-      vi.mocked(incrementFailures).mockResolvedValue(CONFIRM_DOWN_THRESHOLD);
-      vi.mocked(prisma.incident.findFirst).mockResolvedValue(null);
-      vi.mocked(prisma.incident.create).mockResolvedValue({
-        id: 'new-inc',
-        monitorId: 'm1',
-        startedAt,
-        monitor: { name: 'My Service', url: 'https://example.com' },
-      } as any);
-
-      await detectIncident({ monitorId: 'm1', checkStatus: CheckStatus.DOWN, failureReason: null });
-
-      expect(prisma.incident.findFirst).toHaveBeenCalledWith({
-        where: { monitorId: 'm1', resolvedAt: null },
-      });
-      expect(prisma.incident.create).toHaveBeenCalledWith({
-        data: { monitorId: 'm1', failureReason: null },
-        include: { monitor: true },
-      });
-      expect(addAlertNotificationJob).toHaveBeenCalledWith({
-        incidentId: 'new-inc',
-        monitorId: 'm1',
-        monitorName: 'My Service',
-        url: 'https://example.com',
-        eventType: 'OPEN',
-        startedAt,
-      });
-    });
-
-    it('should not create incident or enqueue notification if threshold reached but incident is already open', async () => {
-      vi.mocked(incrementFailures).mockResolvedValue(CONFIRM_DOWN_THRESHOLD + 1);
-      vi.mocked(prisma.incident.findFirst).mockResolvedValue({ id: 'inc1' } as any);
-
-      await detectIncident({ monitorId: 'm1', checkStatus: CheckStatus.DOWN, failureReason: null });
-
-      expect(prisma.incident.findFirst).toHaveBeenCalled();
-      expect(prisma.incident.create).not.toHaveBeenCalled();
-      expect(addAlertNotificationJob).not.toHaveBeenCalled();
-    });
-  });
+    expect(incident.update).toHaveBeenCalledWith({ where: { id: 'incident' },
+      data: { resolvedAt: new Date(), durationSeconds: 60 } });
+  } finally { vi.useRealTimers(); }
 });

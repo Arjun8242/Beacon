@@ -116,6 +116,8 @@ before(async () => {
 
 beforeEach(async () => {
   await prisma.pendingCheck.deleteMany();
+  await prisma.pendingAlert.deleteMany();
+  await alertQueue.obliterate({ force: true });
   await monitorQueue.obliterate({ force: true });
 });
 
@@ -348,12 +350,11 @@ test('concurrent results retain both checks and a coherent monitor snapshot', as
 });
 
 
-test('rejects duplicate execution results without changing the saved snapshot', async () => {
+test('ignores duplicate execution results without changing the saved snapshot', async () => {
   await withMonitor(async (monitor, persist) => {
     const executionId = randomUUID();
     await persist({ executionId });
-    await assert.rejects(persist({ executionId, checkStatus: 'DOWN', responseTime: 20 }),
-      error => error.code === 'P2002');
+    assert.equal(await persist({ executionId, checkStatus: 'DOWN', responseTime: 20 }), false);
     assert.equal(await prisma.check.count({ where: { executionId } }), 1);
     const saved = await prisma.monitor.findUniqueOrThrow({ where: { id: monitor.id } });
     assert.equal(saved.status, 'UP');
@@ -365,10 +366,9 @@ test('concurrent deliveries of one execution save only one result', async () => 
   await withMonitor(async (monitor, persist) => {
     const executionId = randomUUID();
     const results = await Promise.allSettled(Array.from({ length: 10 }, () => persist({ executionId })));
-    assert.equal(results.filter(result => result.status === 'fulfilled').length, 1);
-    for (const result of results.filter(result => result.status === 'rejected')) {
-      assert.equal(result.reason.code, 'P2002');
-    }
+    assert.equal(results.filter(result => result.status === 'fulfilled').length, 10);
+    assert.equal(results.filter(result => result.value === true).length, 1);
+    assert.equal(results.filter(result => result.value === false).length, 9);
     assert.equal(await prisma.check.count({ where: { monitorId: monitor.id } }), 1);
   });
 });
@@ -403,5 +403,223 @@ test('the execution identity migration preserves legacy history', async () => {
     await tx.$executeRawUnsafe('SAVEPOINT invalid_insert');
     await assert.rejects(tx.$executeRawUnsafe(`INSERT INTO "Check" (id) VALUES ('missing-identity')`));
     await tx.$executeRawUnsafe('ROLLBACK TO SAVEPOINT invalid_insert');
+  });
+});
+
+
+test('ten duplicate failures apply the incident transition and completion once', { timeout: 30000 }, async () => {
+  await withMonitor(async (monitor, persist) => {
+    await persist({ checkStatus: 'DOWN' });
+    await persist({ checkStatus: 'DOWN' });
+    const execution = await seed({ monitorId: monitor.id });
+    const results = await Promise.all(Array.from({ length: 10 }, () => persist({
+      executionId: execution.id, checkStatus: 'DOWN',
+    })));
+    assert.equal(results.filter(Boolean).length, 1);
+    assert.equal(await prisma.check.count({ where: { monitorId: monitor.id } }), 3);
+    assert.equal((await prisma.monitor.findUniqueOrThrow({ where: { id: monitor.id } })).consecutiveFailures, 3);
+    assert.equal(await prisma.incident.count({ where: { monitorId: monitor.id } }), 1);
+    assert.equal(await prisma.pendingAlert.count(), 1);
+    assert.equal((await prisma.pendingCheck.findUniqueOrThrow({ where: { id: execution.id } })).outcome, 'COMPLETED');
+    const recoveryId = randomUUID();
+    for (let i = 0; i < 10; i++) await persist({ executionId: recoveryId });
+    assert.equal((await prisma.monitor.findUniqueOrThrow({ where: { id: monitor.id } })).consecutiveFailures, 0);
+    assert.equal(await prisma.incident.count({ where: { monitorId: monitor.id, resolvedAt: { not: null } } }), 1);
+    assert.equal(await prisma.pendingAlert.count(), 2);
+  });
+});
+
+test('an alert intent failure rolls back all effects and allows a clean retry', async () => {
+  await withMonitor(async (monitor, persist) => {
+    await persist({ checkStatus: 'DOWN' });
+    await persist({ checkStatus: 'DOWN' });
+    const execution = await seed({ monitorId: monitor.id });
+    await prisma.$executeRawUnsafe('ALTER TABLE "PendingAlert" ADD CONSTRAINT reject_alert CHECK (false)');
+    try {
+      await assert.rejects(persist({ executionId: execution.id, checkStatus: 'DOWN' }));
+      assert.equal(await prisma.check.count({ where: { executionId: execution.id } }), 0);
+      assert.equal(await prisma.incident.count({ where: { monitorId: monitor.id } }), 0);
+      assert.equal((await prisma.monitor.findUniqueOrThrow({ where: { id: monitor.id } })).consecutiveFailures, 2);
+      assert.equal((await prisma.pendingCheck.findUniqueOrThrow({ where: { id: execution.id } })).outcome, null);
+    } finally {
+      await prisma.$executeRawUnsafe('ALTER TABLE "PendingAlert" DROP CONSTRAINT reject_alert');
+    }
+    assert.equal(await persist({ executionId: execution.id, checkStatus: 'DOWN' }), true);
+    assert.equal(await prisma.pendingAlert.count(), 1);
+  });
+});
+
+test('a committed check is recovered after the worker dies before queue acknowledgement', { timeout: 30000 }, async () => {
+  const { Worker, QUEUE_NAMES } = { ...require(require.resolve('bullmq', { paths: [require.resolve('queue')] })), ...require('queue') };
+  const { processCheck } = require('../../apps/worker/dist/processor/processCheck');
+  const { drainPendingAlerts } = require('../../apps/worker/dist/processor/alertOutbox');
+  await withMonitor(async (monitor, persist) => {
+    await persist({ checkStatus: 'DOWN' });
+    await persist({ checkStatus: 'DOWN' });
+    const execution = await seed({ monitorId: monitor.id });
+    const child = fork(path.join(__dirname, 'checkWorkerProcess.cjs'), [], {
+      cwd: root, env: process.env, execArgv: [], stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
+    });
+    children.add(child);
+    let committed = false;
+    const ready = new Promise((resolve, reject) => {
+      child.on('message', message => {
+        if (message.ready) resolve();
+        if (message.committed) committed = true;
+        if (message.error) reject(new Error(message.error));
+      });
+      child.on('error', reject);
+      child.on('exit', code => reject(new Error('Worker exited early: ' + code)));
+    });
+    await ready;
+    const job = await monitorQueue.add('check', { checkId: execution.id, monitorId: monitor.id, url: monitor.url }, {
+      jobId: execution.id, removeOnComplete: false, removeOnFail: false,
+    });
+    await until(async () => committed, Boolean, 'Worker did not commit');
+    const exited = new Promise(resolve => child.once('exit', resolve));
+    child.kill();
+    await exited;
+    children.delete(child);
+    let probes = 0;
+    const worker = new Worker(QUEUE_NAMES.MONITOR_CHECKS, job => processCheck(job, async () => {
+      probes++;
+      throw new Error('A committed check must not probe again');
+    }), { connection: redisConnection, lockDuration: 1000, stalledInterval: 500 });
+    try {
+      await until(() => job.getState(), state => state === 'completed', 'Stalled job was not recovered');
+      assert.equal(probes, 0);
+      assert.equal(await prisma.check.count({ where: { executionId: execution.id } }), 1);
+      assert.equal((await prisma.monitor.findUniqueOrThrow({ where: { id: monitor.id } })).consecutiveFailures, 3);
+      assert.equal(await prisma.incident.count({ where: { monitorId: monitor.id } }), 1);
+      assert.equal(await prisma.pendingAlert.count(), 1);
+      assert.equal((await prisma.pendingCheck.findUniqueOrThrow({ where: { id: execution.id } })).outcome, 'COMPLETED');
+      await drainPendingAlerts();
+      assert.equal(await alertQueue.getWaitingCount(), 1);
+    } finally { await worker.close(true); }
+  });
+});
+
+test('terminal executions skip the probe and do not create a result', async () => {
+  const { processCheck } = require('../../apps/worker/dist/processor/processCheck');
+  await withMonitor(async (monitor) => {
+    for (const outcome of ['COMPLETED', 'FAILED', 'MISSED', 'CANCELLED']) {
+      const execution = await seed({ monitorId: monitor.id, outcome });
+      await processCheck({ id: execution.id, data: { checkId: execution.id, monitorId: monitor.id, url: monitor.url } },
+        async () => { throw new Error('Terminal executions must not probe'); });
+    }
+    assert.equal(await prisma.check.count({ where: { monitorId: monitor.id } }), 0);
+  });
+});
+
+test('legacy queued retries reuse the same result without probing twice', async () => {
+  const { processCheck } = require('../../apps/worker/dist/processor/processCheck');
+  await withMonitor(async (monitor) => {
+    let probes = 0;
+    const job = { id: randomUUID(), data: { monitorId: monitor.id, url: monitor.url } };
+    const probe = async () => {
+      probes++;
+      return { checkStatus: 'DOWN', statusCode: 503, responseTime: 10, error: null, failureReason: null };
+    };
+    for (let i = 0; i < 10; i++) await processCheck(job, probe);
+    assert.equal(probes, 1);
+    assert.equal(await prisma.check.count({ where: { monitorId: monitor.id } }), 1);
+    assert.equal((await prisma.monitor.findUniqueOrThrow({ where: { id: monitor.id } })).consecutiveFailures, 1);
+  });
+});
+
+test('Redis publication failure leaves a durable alert that can be retried', async () => {
+  const { drainPendingAlerts } = require('../../apps/worker/dist/processor/alertOutbox');
+  await withMonitor(async (monitor, persist) => {
+    for (let i = 0; i < 3; i++) await persist({ checkStatus: 'DOWN' });
+    await redisConnection.call('ACL', 'SETUSER', 'default', '-eval', '-evalsha');
+    try { await assert.rejects(drainPendingAlerts()); }
+    finally { await redisConnection.call('ACL', 'SETUSER', 'default', '+eval', '+evalsha'); }
+    assert.equal(await prisma.pendingAlert.count({ where: { publishedAt: null } }), 1);
+    await drainPendingAlerts();
+    assert.equal(await alertQueue.getWaitingCount(), 1);
+    assert.equal(await prisma.pendingAlert.count({ where: { publishedAt: { not: null } } }), 1);
+  });
+});
+
+test('publication acknowledgement failure does not redeliver a completed alert', { timeout: 30000 }, async () => {
+  const { Worker } = require(require.resolve('bullmq', { paths: [require.resolve('queue')] }));
+  const { QUEUE_NAMES } = require('queue');
+  const { drainPendingAlerts } = require('../../apps/worker/dist/processor/alertOutbox');
+  await withMonitor(async (monitor, persist) => {
+    for (let i = 0; i < 3; i++) await persist({ checkStatus: 'DOWN' });
+    const alert = await prisma.pendingAlert.findFirstOrThrow();
+    let deliveries = 0;
+    const consumer = new Worker(QUEUE_NAMES.ALERT_NOTIFICATIONS, async () => { deliveries++; }, { connection: redisConnection });
+    await prisma.$executeRawUnsafe('ALTER TABLE "PendingAlert" ADD CONSTRAINT reject_ack CHECK ("publishedAt" IS NULL)');
+    try {
+      await assert.rejects(drainPendingAlerts());
+      await until(async () => (await alertQueue.getJob(alert.id))?.getState(), state => state === 'completed', 'Alert did not complete');
+      assert.equal(deliveries, 1);
+    } finally {
+      await prisma.$executeRawUnsafe('ALTER TABLE "PendingAlert" DROP CONSTRAINT reject_ack');
+      await consumer.close(true);
+    }
+    await drainPendingAlerts();
+    assert.equal(await alertQueue.getWaitingCount(), 0);
+    assert.equal(await alertQueue.getCompletedCount(), 1);
+    assert.ok((await prisma.pendingAlert.findUniqueOrThrow({ where: { id: alert.id } })).publishedAt);
+  });
+});
+
+
+test('a database failure causes a real queue retry instead of completing the execution', { timeout: 30000 }, async () => {
+  const { Worker } = require(require.resolve('bullmq', { paths: [require.resolve('queue')] }));
+  const { QUEUE_NAMES } = require('queue');
+  const { processCheck } = require('../../apps/worker/dist/processor/processCheck');
+  await withMonitor(async monitor => {
+    const execution = await seed({ monitorId: monitor.id });
+    await prisma.$executeRawUnsafe('ALTER TABLE "Monitor" ADD CONSTRAINT reject_result CHECK ("latestResponseTime" IS DISTINCT FROM 123456)');
+    let probes = 0, releaseRetry;
+    const retryReady = new Promise(resolve => { releaseRetry = resolve; });
+    const worker = new Worker(QUEUE_NAMES.MONITOR_CHECKS, job => processCheck(job, async () => {
+      probes++;
+      if (probes > 1) await retryReady;
+      return { checkStatus: 'DOWN', statusCode: 503, responseTime: 123456, error: null, failureReason: null };
+    }), { connection: redisConnection });
+    const failed = new Promise(resolve => worker.once('failed', resolve));
+    try {
+      const job = await monitorQueue.add('check', { checkId: execution.id, monitorId: monitor.id, url: monitor.url }, {
+        jobId: execution.id, attempts: 2, removeOnComplete: false, removeOnFail: false,
+      });
+      await failed;
+      assert.equal(await prisma.check.count({ where: { executionId: execution.id } }), 0);
+      assert.equal((await prisma.pendingCheck.findUniqueOrThrow({ where: { id: execution.id } })).outcome, null);
+      await prisma.$executeRawUnsafe('ALTER TABLE "Monitor" DROP CONSTRAINT reject_result');
+      releaseRetry();
+      await until(() => job.getState(), state => state === 'completed', 'Database retry did not complete');
+      assert.equal(probes, 2);
+      assert.equal(await prisma.check.count({ where: { executionId: execution.id } }), 1);
+      assert.equal((await prisma.monitor.findUniqueOrThrow({ where: { id: monitor.id } })).consecutiveFailures, 1);
+      assert.equal((await prisma.pendingCheck.findUniqueOrThrow({ where: { id: execution.id } })).outcome, 'COMPLETED');
+    } finally {
+      releaseRetry();
+      await worker.close(true);
+      await prisma.$executeRawUnsafe('ALTER TABLE "Monitor" DROP CONSTRAINT IF EXISTS reject_result');
+    }
+  });
+});
+
+test('worker startup publishes durable alerts left by an earlier process', { timeout: 30000 }, async () => {
+  await withMonitor(async (monitor, persist) => {
+    for (let i = 0; i < 3; i++) await persist({ checkStatus: 'DOWN' });
+    const child = fork(path.join(root, 'apps/worker/dist/index.js'), [], {
+      cwd: root, env: process.env, execArgv: [], stdio: 'ignore',
+    });
+    children.add(child);
+    try {
+      await until(() => prisma.pendingAlert.count({ where: { publishedAt: { not: null } } }),
+        count => count === 1, 'Worker did not recover pending alerts');
+      assert.equal(await alertQueue.getWaitingCount(), 1);
+    } finally {
+      const exited = new Promise(resolve => child.once('exit', resolve));
+      child.kill();
+      await exited;
+      children.delete(child);
+    }
   });
 });

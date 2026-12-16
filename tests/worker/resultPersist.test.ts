@@ -1,14 +1,23 @@
 import { beforeEach, expect, it, vi } from 'vitest';
 import { CheckStatus } from 'shared';
-const mocks = vi.hoisted(() => ({ create: vi.fn(), update: vi.fn() }));
+const mocks = vi.hoisted(() => ({ create: vi.fn(), update: vi.fn(), find: vi.fn(), query: vi.fn().mockResolvedValue([]), finish: vi.fn() }));
 vi.mock('database', () => ({ prisma: {
   $transaction: async (run: (tx: unknown) => Promise<unknown>) => run({
-    check: { create: mocks.create }, monitor: { update: mocks.update },
+    $queryRaw: mocks.query, check: { create: mocks.create, findUnique: mocks.find },
+    monitor: { update: mocks.update }, pendingCheck: { updateMany: mocks.finish },
   }),
 } }));
+vi.mock('../../apps/worker/src/processor/incidentDetect', () => ({ detectIncident: vi.fn().mockResolvedValue(null) }));
+import { detectIncident } from '../../apps/worker/src/processor/incidentDetect';
 import { persistResult } from '../../apps/worker/src/processor/resultPersist';
 
-beforeEach(() => vi.resetAllMocks());
+beforeEach(() => {
+  vi.resetAllMocks();
+  vi.mocked(detectIncident).mockResolvedValue(null);
+  mocks.query.mockResolvedValue([]);
+  mocks.find.mockResolvedValue(null);
+  mocks.update.mockResolvedValue({ consecutiveFailures: 0 });
+});
 const result = { executionId: 'execution', monitorId: 'monitor', checkStatus: CheckStatus.UP, statusCode: 200, responseTime: 10, error: null, failureReason: null };
 
 it('uses the saved observation timestamp for the monitor', async () => {
@@ -18,7 +27,7 @@ it('uses the saved observation timestamp for the monitor', async () => {
   expect(mocks.create).toHaveBeenCalledWith({ data: expect.objectContaining({ executionId: 'execution' }) });
   expect(mocks.update).toHaveBeenCalledWith({
     where: { id: 'monitor' },
-    data: { status: CheckStatus.UP, lastCheckedAt: checkedAt, latestResponseTime: 10 },
+    data: { status: CheckStatus.UP, lastCheckedAt: checkedAt, latestResponseTime: 10, consecutiveFailures: 0 },
   });
 });
 

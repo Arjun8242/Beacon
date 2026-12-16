@@ -42,6 +42,7 @@ model Monitor {
   active           Boolean       @default(true)
   status           MonitorStatus @default(PENDING)
   lastCheckedAt    DateTime?
+  consecutiveFailures Int       @default(0)
   latestResponseTime Int?     
   nextCheckAt      DateTime      @default(now())
   createdAt        DateTime      @default(now())
@@ -117,3 +118,13 @@ model PendingCheck {
   @@index([outcome, reconcileAfter])
 }
 
+
+model PendingAlert {
+  id          String   @id @default(uuid())
+  executionId String   @unique
+  payload     Json
+  createdAt   DateTime @default(now())
+  publishedAt DateTime?
+
+  @@index([publishedAt, createdAt])
+}
