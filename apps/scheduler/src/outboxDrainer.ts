@@ -1,31 +1,51 @@
+import { randomUUID } from 'node:crypto';
 import { prisma } from 'database';
-import { drainOutbox } from './scheduler';
+import { addCheckJobsBulk } from 'queue';
+import { env } from './config/env';
 
-/**
- * Drains any leftover PendingCheck rows from a previous crash.
- * Called once on startup before the cron scheduler registers,
- * ensuring no claimed monitors are silently lost.
- */
-export async function drainStaleOutbox(): Promise<void> {
+let draining = false;
+
+export async function drainStaleOutbox(): Promise<number> {
+  if (draining) return 0;
+  draining = true;
+  const token = randomUUID();
   try {
-    const staleRows = await prisma.pendingCheck.findMany({
-      select: { id: true, monitorId: true, url: true },
-    });
+    const rows = await prisma.$queryRaw<{ id: string; monitorId: string; url: string; ageMs: number }[]>`
+      WITH available AS (
+        SELECT id FROM "PendingCheck"
+        WHERE outcome IS NULL AND "publishedAt" IS NULL AND "startedAt" IS NULL
+          AND ("leaseUntil" IS NULL OR "leaseUntil" <= NOW())
+        ORDER BY "claimedAt", id
+        LIMIT ${env.OUTBOX_BATCH_SIZE}
+        FOR UPDATE SKIP LOCKED
+      )
+      UPDATE "PendingCheck" p
+      SET "leaseToken" = ${token}, "leaseUntil" = NOW() + (60 + random() * 30) * INTERVAL '1 second'
+      FROM available WHERE p.id = available.id
+      RETURNING p.id, p."monitorId", p.url,
+        EXTRACT(EPOCH FROM (NOW() - p."claimedAt"))::double precision * 1000 AS "ageMs"
+    `;
+    if (!rows.length) return 0;
 
-    if (staleRows.length === 0) {
-      console.log(JSON.stringify({ event: 'outbox_drain_startup', stale: 0 }));
-      return;
-    }
-
-    console.log(JSON.stringify({ event: 'outbox_drain_startup_found', stale: staleRows.length }));
-
-    const enqueued = await drainOutbox(staleRows);
-
-    console.log(JSON.stringify({ event: 'outbox_drain_startup_complete', enqueued }));
-  } catch (error) {
-    console.error(JSON.stringify({
-      event: 'outbox_drain_startup_error',
-      error: (error as Error).message,
+    console.log(JSON.stringify({
+      event: 'outbox_batch_claimed',
+      count: rows.length,
+      oldestClaimedAgeMs: Math.max(0, ...rows.map(row => row.ageMs)),
     }));
+    await addCheckJobsBulk(rows.map(row => ({
+      checkId: row.id, monitorId: row.monitorId, url: row.url,
+    })));
+    const acknowledged = await prisma.$executeRaw`
+      UPDATE "PendingCheck" SET "publishedAt" = COALESCE("publishedAt", NOW()),
+        "reconcileAfter" = NOW() + INTERVAL '5 minutes', "leaseUntil" = NULL, "leaseToken" = NULL
+      WHERE "leaseToken" = ${token} AND "leaseUntil" > NOW()
+    `;
+    return acknowledged;
+  } catch (error) {
+    // Expired claims become available again after a publish or acknowledgement failure.
+    console.error(JSON.stringify({ event: 'outbox_drain_error', error: (error as Error).message }));
+    return 0;
+  } finally {
+    draining = false;
   }
 }

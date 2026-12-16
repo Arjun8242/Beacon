@@ -13,7 +13,7 @@ type PersistParams = {
 export async function persistResult(params: PersistParams) {
   const { monitorId, checkStatus, statusCode, responseTime, error, failureReason } = params;
 
-  await prisma.check.create({
+  const check = await prisma.check.create({
     data: {
       monitorId,
       status: checkStatus,
@@ -26,6 +26,6 @@ export async function persistResult(params: PersistParams) {
 
   await prisma.monitor.update({
     where: { id: monitorId },
-    data: { status: checkStatus, lastCheckedAt: new Date(), latestResponseTime: responseTime },
+    data: { status: checkStatus, lastCheckedAt: check.checkedAt, latestResponseTime: responseTime },
   });
 }

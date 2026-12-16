@@ -11,6 +11,7 @@
     "db:generate": "pnpm --filter database db:generate",
     "db:migrate": "pnpm --filter database db:migrate",
     "test": "vitest run",
+    "test:integration": "pnpm db:generate && pnpm --filter scheduler... --filter worker... run build && node --test tests/integration/outbox.test.cjs",
     "postinstall": "pnpm run db:generate",
     "start:monolith": "concurrently -n API,WORKER,SCHEDULER,NOTIFIER -c blue,green,yellow,magenta \"node apps/api/dist/index.js\" \"node apps/worker/dist/index.js\" \"node apps/scheduler/dist/index.js\" \"node apps/notifier/dist/index.js\"",
     "start:api": "node apps/api/dist/index.js",
