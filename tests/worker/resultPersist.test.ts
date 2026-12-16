@@ -9,12 +9,13 @@ vi.mock('database', () => ({ prisma: {
 import { persistResult } from '../../apps/worker/src/processor/resultPersist';
 
 beforeEach(() => vi.resetAllMocks());
-const result = { monitorId: 'monitor', checkStatus: CheckStatus.UP, statusCode: 200, responseTime: 10, error: null, failureReason: null };
+const result = { executionId: 'execution', monitorId: 'monitor', checkStatus: CheckStatus.UP, statusCode: 200, responseTime: 10, error: null, failureReason: null };
 
 it('uses the saved observation timestamp for the monitor', async () => {
   const checkedAt = new Date('2026-12-16T00:00:00Z');
   mocks.create.mockResolvedValue({ checkedAt });
   await persistResult(result);
+  expect(mocks.create).toHaveBeenCalledWith({ data: expect.objectContaining({ executionId: 'execution' }) });
   expect(mocks.update).toHaveBeenCalledWith({
     where: { id: 'monitor' },
     data: { status: CheckStatus.UP, lastCheckedAt: checkedAt, latestResponseTime: 10 },

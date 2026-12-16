@@ -55,6 +55,7 @@ model Monitor {
 }
 
 model Check {
+  executionId  String?     @unique
   id           String      @id @default(uuid())
   monitorId    String
   monitor      Monitor     @relation(fields: [monitorId], references: [id], onDelete: Cascade)

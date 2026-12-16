@@ -27,8 +27,10 @@ const worker = new Worker<MonitorCheckJob>(
     const { checkId, monitorId, url } = parsed.data;
     if (checkId && !await startExecution(checkId)) return;
 
+    if (!checkId && !job.id) throw new UnrecoverableError('Missing check execution identity');
+    const executionId = checkId ?? `legacy:${job.id}`;
     const result = await runCheck(url);
-    await persistResult({ monitorId, ...result });
+    await persistResult({ executionId, monitorId, ...result });
     await detectIncident({ monitorId, checkStatus: result.checkStatus, failureReason: result.failureReason });
 
     if (checkId) await finishExecution(checkId, 'COMPLETED');

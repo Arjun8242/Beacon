@@ -296,7 +296,7 @@ async function withMonitor(run) {
     } });
     const { persistResult } = require('../../apps/worker/dist/processor/resultPersist.js');
     await run(monitor, result => persistResult({
-      monitorId: monitor.id, checkStatus: 'UP', statusCode: 200,
+      executionId: randomUUID(), monitorId: monitor.id, checkStatus: 'UP', statusCode: 200,
       responseTime: 10, error: null, failureReason: null, ...result,
     }));
   } finally {
@@ -344,5 +344,64 @@ test('concurrent results retain both checks and a coherent monitor snapshot', as
     const matching = checks.find(check => check.status === saved.status);
     assert.equal(saved.latestResponseTime, matching.responseTime);
     assert.deepEqual(saved.lastCheckedAt, matching.checkedAt);
+  });
+});
+
+
+test('rejects duplicate execution results without changing the saved snapshot', async () => {
+  await withMonitor(async (monitor, persist) => {
+    const executionId = randomUUID();
+    await persist({ executionId });
+    await assert.rejects(persist({ executionId, checkStatus: 'DOWN', responseTime: 20 }),
+      error => error.code === 'P2002');
+    assert.equal(await prisma.check.count({ where: { executionId } }), 1);
+    const saved = await prisma.monitor.findUniqueOrThrow({ where: { id: monitor.id } });
+    assert.equal(saved.status, 'UP');
+    assert.equal(saved.latestResponseTime, 10);
+  });
+});
+
+test('concurrent deliveries of one execution save only one result', async () => {
+  await withMonitor(async (monitor, persist) => {
+    const executionId = randomUUID();
+    const results = await Promise.allSettled(Array.from({ length: 10 }, () => persist({ executionId })));
+    assert.equal(results.filter(result => result.status === 'fulfilled').length, 1);
+    for (const result of results.filter(result => result.status === 'rejected')) {
+      assert.equal(result.reason.code, 'P2002');
+    }
+    assert.equal(await prisma.check.count({ where: { monitorId: monitor.id } }), 1);
+  });
+});
+
+test('requires an execution identity for new database records', async () => {
+  await withMonitor(async (monitor, persist) => {
+    for (const executionId of [null, '']) {
+      await assert.rejects(prisma.check.create({ data: {
+        monitorId: monitor.id, executionId, status: 'UP',
+      } }));
+    }
+    assert.equal(await prisma.check.count({ where: { monitorId: monitor.id } }), 0);
+    await persist({ executionId: 'legacy:existing-job' });
+    assert.equal(await prisma.check.count({ where: { executionId: 'legacy:existing-job' } }), 1);
+  });
+});
+
+
+test('the execution identity migration preserves legacy history', async () => {
+  const { readFile } = require('node:fs/promises');
+  const migration = await readFile(path.join(root,
+    'packages/database/prisma/migrations/20261217010000_add_check_execution_id/migration.sql'), 'utf8');
+  await prisma.$transaction(async tx => {
+    await tx.$executeRawUnsafe('CREATE TEMP TABLE "Check" (id TEXT PRIMARY KEY) ON COMMIT DROP');
+    await tx.$executeRawUnsafe(`INSERT INTO "Check" (id) VALUES ('old-one'), ('old-two')`);
+    for (const statement of migration.split(';').filter(part => part.trim())) {
+      await tx.$executeRawUnsafe(statement);
+    }
+    const legacy = await tx.$queryRawUnsafe('SELECT "executionId" FROM "Check"');
+    assert.deepEqual(legacy, [{ executionId: null }, { executionId: null }]);
+    await tx.$executeRawUnsafe(`INSERT INTO "Check" (id, "executionId") VALUES ('new', 'execution')`);
+    await tx.$executeRawUnsafe('SAVEPOINT invalid_insert');
+    await assert.rejects(tx.$executeRawUnsafe(`INSERT INTO "Check" (id) VALUES ('missing-identity')`));
+    await tx.$executeRawUnsafe('ROLLBACK TO SAVEPOINT invalid_insert');
   });
 });

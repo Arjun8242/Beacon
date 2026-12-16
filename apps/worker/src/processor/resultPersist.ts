@@ -2,6 +2,7 @@ import { prisma } from 'database';
 import { CheckStatus, FailureReason } from 'shared';
 
 type PersistParams = {
+  executionId: string;
   monitorId: string;
   checkStatus: CheckStatus;
   statusCode: number | null;
@@ -11,11 +12,12 @@ type PersistParams = {
 };
 
 export async function persistResult(params: PersistParams) {
-  const { monitorId, checkStatus, statusCode, responseTime, error, failureReason } = params;
+  const { executionId, monitorId, checkStatus, statusCode, responseTime, error, failureReason } = params;
 
   await prisma.$transaction(async tx => {
     const check = await tx.check.create({
       data: {
+        executionId,
         monitorId,
         status: checkStatus,
         statusCode,
