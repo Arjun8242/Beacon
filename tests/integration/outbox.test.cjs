@@ -914,20 +914,34 @@ test('interval change during probe cannot persist an old result', async () => {
   });
 });
 
-test('name edits keep the version and fresh scheduler work uses the new version', async () => {
+test('name edits preserve the version and new checks use the updated method', async () => {
   const { update } = require('../../apps/api/dist/monitorService');
   await withMonitor(async monitor => {
     await update(monitor.id, monitor.userId, { name: 'Renamed' });
     assert.equal((await prisma.monitor.findUniqueOrThrow({ where: { id: monitor.id } })).configVersion, 1);
     await update(monitor.id, monitor.userId, { url: 'https://new.example.test' });
+    assert.equal((await prisma.monitor.findUniqueOrThrow({ where: { id: monitor.id } })).configVersion, 2);
+    await update(monitor.id, monitor.userId, { method: 'HEAD' });
     const changed = await prisma.monitor.findUniqueOrThrow({ where: { id: monitor.id } });
-    assert.equal(changed.configVersion, 2);
+    assert.equal(changed.configVersion, 3);
     await prisma.monitor.update({ where: { id: monitor.id }, data: { nextCheckAt: new Date(0) } });
     const scheduler = require('../../apps/scheduler/dist/scheduler');
     try { await scheduler.claimAndOutbox(); } finally { clearInterval(scheduler.schedulerTimer); }
     const pending = await prisma.pendingCheck.findFirstOrThrow({ where: { monitorId: monitor.id, outcome: null } });
-    assert.equal(pending.configVersion, 2);
+    assert.equal(pending.configVersion, 3);
     assert.equal(pending.url, changed.url);
+    assert.equal(pending.method, 'HEAD');
+    const { drainStaleOutbox } = require('../../apps/scheduler/dist/outboxDrainer');
+    await drainStaleOutbox();
+    const job = await monitorQueue.getJob(pending.id);
+    assert.equal(job.data.method, 'HEAD');
+    const { processCheck } = require('../../apps/worker/dist/processor/processCheck');
+    let observedMethod;
+    await processCheck(job, async (_url, method) => {
+      observedMethod = method;
+      return { checkStatus: 'UP', statusCode: 200, responseTime: 1, error: null, failureReason: null };
+    });
+    assert.equal(observedMethod, 'HEAD');
   });
 });
 

@@ -56,13 +56,14 @@ export async function getById(monitorId: string, userId: string) {
 export async function update(monitorId: string, userId: string, data: Partial<CreateMonitorDTO>) {
   await findOwned(monitorId, userId);
 
-  // Only allow updating name, url, interval
+  // Only allow updating name, url, interval, method
   const allowedFields: Partial<CreateMonitorDTO> = {};
   if (data.name !== undefined) allowedFields.name = data.name;
   if (data.url !== undefined) allowedFields.url = data.url;
+  if (data.method !== undefined) allowedFields.method = data.method;
   if (data.interval !== undefined) allowedFields.interval = data.interval;
 
-  if (data.url === undefined && data.interval === undefined) return prisma.monitor.update({
+  if (data.url === undefined && data.interval === undefined && data.method === undefined) return prisma.monitor.update({
     where: { id: monitorId }, data: allowedFields,
   });
   return prisma.$transaction(async tx => {

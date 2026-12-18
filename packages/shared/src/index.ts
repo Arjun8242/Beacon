@@ -70,6 +70,7 @@ export const CONFIRM_DOWN_THRESHOLD = 3;//site must be down for 3 consecutive ch
 export const CreateMonitorSchema = z.object({
   name: z.string().min(1).max(255),
   url: z.string().url().regex(/^https?:\/\//i, 'Expected an HTTP(S) URL'),
+  method: z.enum(['GET', 'HEAD']).default('GET'),
   interval: z.number().refine((val) => (ALLOWED_INTERVALS as readonly number[]).includes(val), {
     message: `Interval must be one of: ${ALLOWED_INTERVALS.join(', ')}`,
   }).default(60),
@@ -80,6 +81,7 @@ export type CreateMonitorDTO = z.infer<typeof CreateMonitorSchema>;//reads the C
 export const MonitorCheckJobSchema = z.object({
   checkId: z.string().uuid().optional(),
   configVersion: z.number().int().positive().optional(),
+  method: z.enum(['GET', 'HEAD']).optional(),
   monitorId: z.string().min(1),
   url: z.string().url().regex(/^https?:\/\//i),
 });

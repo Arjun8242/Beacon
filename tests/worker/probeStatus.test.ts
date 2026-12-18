@@ -20,6 +20,8 @@ it.each([
 
 it('rejects a non-HTTP scheme in the API schema', () => {
   expect(CreateMonitorSchema.safeParse({ name: 'test', url: 'ftp://target.test' }).success).toBe(false);
+  expect(CreateMonitorSchema.safeParse({ name: 'test', url: 'https://target.test', method: 'POST' }).success).toBe(false);
+  expect(CreateMonitorSchema.parse({ name: 'test', url: 'https://target.test', method: 'HEAD' }).method).toBe('HEAD');
 });
 
 it('rejects the entire DNS answer if any destination is restricted', async () => {
@@ -30,10 +32,10 @@ it('rejects the entire DNS answer if any destination is restricted', async () =>
     .rejects.toThrow('Monitor destination is restricted');
 });
 
-it.each([200, 302])('reads HTTP %i from a pinned connection and closes after headers', async status => {
+it.each([{ status: 200, method: 'GET' }, { status: 200, method: 'HEAD' }, { status: 302, method: 'GET' }] as const)('reads HTTP $status with $method from a pinned connection and closes after headers', async ({ status, method }) => {
   const seen: string[] = [];
   const server = http.createServer((req, res) => {
-    seen.push(req.headers.host!);
+    seen.push(`${req.method} ${req.headers.host}`);
     res.writeHead(status, { Location: 'http://127.0.0.1/' });
     res.flushHeaders(); // The probe must finish even if the response body never does.
   });
@@ -58,10 +60,10 @@ it.each([200, 302])('reads HTTP %i from a pinned connection and closes after hea
     });
   });
   try {
-    await expect(probeStatus(`http://target.test:${port}/`, AbortSignal.timeout(1000))).resolves.toBe(status);
+    await expect(probeStatus(`http://target.test:${port}/`, AbortSignal.timeout(1000), method)).resolves.toBe(status);
     expect(pinned).toBe(address);
     expect(lookup).toHaveBeenCalledTimes(1);
-    expect(seen).toEqual([`target.test:${port}`]);
+    expect(seen).toEqual([`${method} target.test:${port}`]);
   } finally {
     server.closeAllConnections();
     await new Promise<void>(resolve => server.close(() => resolve()));

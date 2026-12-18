@@ -149,7 +149,7 @@ export async function claimAndOutbox(): Promise<ClaimedMonitor[]> {
     // Single raw-SQL transaction: claim → update nextCheckAt → insert outbox
     const claimed = await prisma.$queryRaw<ClaimedMonitor[]>`
       WITH due AS (
-        SELECT id, url, interval, "configVersion", "nextCheckAt",
+        SELECT id, url, method, interval, "configVersion", "nextCheckAt",
           FLOOR(EXTRACT(EPOCH FROM (NOW() - "nextCheckAt")) / interval)::bigint AS skipped
         FROM "Monitor"
         WHERE "active" = true AND "nextCheckAt" <= NOW()
@@ -162,18 +162,18 @@ export async function claimAndOutbox(): Promise<ClaimedMonitor[]> {
         SET "nextCheckAt" = due."nextCheckAt" + (due.skipped + 1) * make_interval(secs => due.interval)
         FROM due
         WHERE m.id = due.id
-        RETURNING m.id AS "monitorId", m.url, due."nextCheckAt" AS original,
+        RETURNING m.id AS "monitorId", m.url, m.method, due."nextCheckAt" AS original,
           due.interval, due.skipped, due."configVersion"
       )
       INSERT INTO "PendingCheck" (
-        id, "monitorId", url, "claimedAt", "scheduledAt", "intervalSeconds",
+        id, "monitorId", url, method, "claimedAt", "scheduledAt", "intervalSeconds",
         "missedSlots", "configVersion", outcome, "completedAt"
       )
-      SELECT gen_random_uuid(), "monitorId", url, NOW(),
+      SELECT gen_random_uuid(), "monitorId", url, method, NOW(),
         original + skipped * make_interval(secs => interval), interval, 0, "configVersion", NULL, NULL
       FROM updated
       UNION ALL
-      SELECT gen_random_uuid(), "monitorId", url, NOW(),
+      SELECT gen_random_uuid(), "monitorId", url, method, NOW(),
         original, interval, skipped, "configVersion", 'MISSED', NOW()
       FROM updated WHERE skipped > 0
       RETURNING id, "monitorId", url;

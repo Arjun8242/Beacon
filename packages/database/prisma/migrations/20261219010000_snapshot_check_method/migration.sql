@@ -1,0 +1,1 @@
+ALTER TABLE "PendingCheck" ADD COLUMN "method" TEXT NOT NULL DEFAULT 'GET';

@@ -15,8 +15,8 @@ export async function applyObservation(tx: Prisma.TransactionClient, check: Chec
 
 export async function drainMonitor(monitorId: string) {
   await prisma.$transaction(async tx => {
-    const monitors = await tx.$queryRaw<{ lastAppliedScheduledAt: Date | null; active: boolean; configVersion: number }[]>`
-      SELECT "lastAppliedScheduledAt", active, "configVersion" FROM "Monitor" WHERE id = ${monitorId} FOR UPDATE
+    const monitors = await tx.$queryRaw<{ lastAppliedScheduledAt: Date | null; active: boolean; configVersion: number; method: string }[]>`
+      SELECT "lastAppliedScheduledAt", active, "configVersion", method FROM "Monitor" WHERE id = ${monitorId} FOR UPDATE
     `;
     if (!monitors.length) return;
     if (!monitors[0].active) {
@@ -46,7 +46,7 @@ export async function drainMonitor(monitorId: string) {
       const late = cursor !== null && execution.scheduledAt <= cursor;
       if (!late && !execution.outcome && !execution.expired) return;
       if (!execution.outcome) await tx.pendingCheck.update({ where: { id: execution.id }, data: { outcome: 'MISSED', completedAt: new Date() } });
-      const apply = execution.configVersion === monitors[0].configVersion && !late && execution.outcome === 'COMPLETED' && check?.applicationState === 'PENDING';
+      const apply = execution.configVersion === monitors[0].configVersion && execution.method === monitors[0].method && !late && execution.outcome === 'COMPLETED' && check?.applicationState === 'PENDING';
       if (execution.outcome === 'COMPLETED' && !check) throw new Error('Completed execution has no observation');
       if (apply) await applyObservation(tx, check!);
       else {

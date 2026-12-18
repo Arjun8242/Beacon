@@ -41,7 +41,7 @@ function classifyError(err: unknown): { reason: FailureReason; message: string }
   return { reason: FailureReason.UNKNOWN_ERROR, message: error.message || 'Unknown error' };
 }
 
-export async function runCheck(url: string): Promise<CheckResult> {
+export async function runCheck(url: string, method: 'GET' | 'HEAD' = 'GET'): Promise<CheckResult> {
   const startTime = performance.now();
 
   let statusCode: number | null = null;
@@ -50,7 +50,7 @@ export async function runCheck(url: string): Promise<CheckResult> {
   let failureReason: FailureReason | null = null;
 
   try {
-    statusCode = await probeStatus(url, AbortSignal.timeout(env.DEFAULT_TIMEOUT));
+    statusCode = await probeStatus(url, AbortSignal.timeout(env.DEFAULT_TIMEOUT), method);
 
     if (statusCode >= 500) {
       checkStatus = CheckStatus.DOWN;

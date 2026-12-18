@@ -107,6 +107,7 @@ model PendingCheck {
   id        String   @id @default(uuid())
   monitorId String
   url       String
+  method    String @default("GET")
   claimedAt DateTime @default(now())
   scheduledAt DateTime?
   intervalSeconds Int?
