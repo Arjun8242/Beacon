@@ -73,7 +73,7 @@ async function drain() {
 async function seed(extra = {}) {
   return prisma.pendingCheck.create({ data: {
     monitorId: randomUUID(), url: 'https://controlled.example.test',
-    claimedAt: new Date(Date.now() - 30000), ...extra,
+    claimedAt: new Date(Date.now() - 30000), scheduledAt: new Date(), ...extra,
   } });
 }
 
@@ -297,10 +297,10 @@ async function withMonitor(run) {
       url: 'https://controlled.example.test', active: false,
     } });
     const { persistResult } = require('../../apps/worker/dist/processor/resultPersist.js');
-    await run(monitor, result => persistResult({
-      executionId: randomUUID(), monitorId: monitor.id, checkStatus: 'UP', statusCode: 200,
+    await run(monitor, async result => { const inserted = await persistResult({
+      executionId: 'legacy:' + randomUUID(), monitorId: monitor.id, checkStatus: 'UP', statusCode: 200,
       responseTime: 10, error: null, failureReason: null, ...result,
-    }));
+    }); await require('../../apps/worker/dist/processor/application').drainMonitor(monitor.id); return inserted; });
   } finally {
     await prisma.user.delete({ where: { id: user.id } });
   }
@@ -352,7 +352,7 @@ test('concurrent results retain both checks and a coherent monitor snapshot', as
 
 test('ignores duplicate execution results without changing the saved snapshot', async () => {
   await withMonitor(async (monitor, persist) => {
-    const executionId = randomUUID();
+    const executionId = "legacy:" + randomUUID();
     await persist({ executionId });
     assert.equal(await persist({ executionId, checkStatus: 'DOWN', responseTime: 20 }), false);
     assert.equal(await prisma.check.count({ where: { executionId } }), 1);
@@ -364,7 +364,7 @@ test('ignores duplicate execution results without changing the saved snapshot', 
 
 test('concurrent deliveries of one execution save only one result', async () => {
   await withMonitor(async (monitor, persist) => {
-    const executionId = randomUUID();
+    const executionId = "legacy:" + randomUUID();
     const results = await Promise.allSettled(Array.from({ length: 10 }, () => persist({ executionId })));
     assert.equal(results.filter(result => result.status === 'fulfilled').length, 10);
     assert.equal(results.filter(result => result.value === true).length, 1);
@@ -421,7 +421,7 @@ test('ten duplicate failures apply the incident transition and completion once',
     assert.equal(await prisma.incident.count({ where: { monitorId: monitor.id } }), 1);
     assert.equal(await prisma.pendingAlert.count(), 1);
     assert.equal((await prisma.pendingCheck.findUniqueOrThrow({ where: { id: execution.id } })).outcome, 'COMPLETED');
-    const recoveryId = randomUUID();
+    const recoveryId = "legacy:" + randomUUID();
     for (let i = 0; i < 10; i++) await persist({ executionId: recoveryId });
     assert.equal((await prisma.monitor.findUniqueOrThrow({ where: { id: monitor.id } })).consecutiveFailures, 0);
     assert.equal(await prisma.incident.count({ where: { monitorId: monitor.id, resolvedAt: { not: null } } }), 1);
@@ -437,14 +437,14 @@ test('an alert intent failure rolls back all effects and allows a clean retry', 
     await prisma.$executeRawUnsafe('ALTER TABLE "PendingAlert" ADD CONSTRAINT reject_alert CHECK (false)');
     try {
       await assert.rejects(persist({ executionId: execution.id, checkStatus: 'DOWN' }));
-      assert.equal(await prisma.check.count({ where: { executionId: execution.id } }), 0);
+      assert.equal(await prisma.check.count({ where: { executionId: execution.id, applicationState: 'PENDING' } }), 1);
       assert.equal(await prisma.incident.count({ where: { monitorId: monitor.id } }), 0);
       assert.equal((await prisma.monitor.findUniqueOrThrow({ where: { id: monitor.id } })).consecutiveFailures, 2);
-      assert.equal((await prisma.pendingCheck.findUniqueOrThrow({ where: { id: execution.id } })).outcome, null);
+      assert.equal((await prisma.pendingCheck.findUniqueOrThrow({ where: { id: execution.id } })).outcome, 'COMPLETED');
     } finally {
       await prisma.$executeRawUnsafe('ALTER TABLE "PendingAlert" DROP CONSTRAINT reject_alert');
     }
-    assert.equal(await persist({ executionId: execution.id, checkStatus: 'DOWN' }), true);
+    assert.equal(await persist({ executionId: execution.id, checkStatus: 'DOWN' }), false);
     assert.equal(await prisma.pendingAlert.count(), 1);
   });
 });
@@ -476,6 +476,8 @@ test('a committed check is recovered after the worker dies before queue acknowle
       jobId: execution.id, removeOnComplete: false, removeOnFail: false,
     });
     await until(async () => committed, Boolean, 'Worker did not commit');
+    assert.equal((await prisma.check.findUniqueOrThrow({ where: { executionId: execution.id } })).applicationState, 'PENDING');
+    assert.equal(await prisma.incident.count({ where: { monitorId: monitor.id } }), 0);
     const exited = new Promise(resolve => child.once('exit', resolve));
     child.kill();
     await exited;
@@ -503,7 +505,7 @@ test('terminal executions skip the probe and do not create a result', async () =
   const { processCheck } = require('../../apps/worker/dist/processor/processCheck');
   await withMonitor(async (monitor) => {
     for (const outcome of ['COMPLETED', 'FAILED', 'MISSED', 'CANCELLED']) {
-      const execution = await seed({ monitorId: monitor.id, outcome });
+      const execution = await seed({ monitorId: monitor.id, outcome, applicationState: 'SKIPPED' });
       await processCheck({ id: execution.id, data: { checkId: execution.id, monitorId: monitor.id, url: monitor.url } },
         async () => { throw new Error('Terminal executions must not probe'); });
     }
@@ -587,12 +589,12 @@ test('a database failure causes a real queue retry instead of completing the exe
         jobId: execution.id, attempts: 2, removeOnComplete: false, removeOnFail: false,
       });
       await failed;
-      assert.equal(await prisma.check.count({ where: { executionId: execution.id } }), 0);
-      assert.equal((await prisma.pendingCheck.findUniqueOrThrow({ where: { id: execution.id } })).outcome, null);
+      assert.equal(await prisma.check.count({ where: { executionId: execution.id, applicationState: 'PENDING' } }), 1);
+      assert.equal((await prisma.pendingCheck.findUniqueOrThrow({ where: { id: execution.id } })).outcome, 'COMPLETED');
       await prisma.$executeRawUnsafe('ALTER TABLE "Monitor" DROP CONSTRAINT reject_result');
       releaseRetry();
       await until(() => job.getState(), state => state === 'completed', 'Database retry did not complete');
-      assert.equal(probes, 2);
+      assert.equal(probes, 1);
       assert.equal(await prisma.check.count({ where: { executionId: execution.id } }), 1);
       assert.equal((await prisma.monitor.findUniqueOrThrow({ where: { id: monitor.id } })).consecutiveFailures, 1);
       assert.equal((await prisma.pendingCheck.findUniqueOrThrow({ where: { id: execution.id } })).outcome, 'COMPLETED');
@@ -621,5 +623,204 @@ test('worker startup publishes durable alerts left by an earlier process', { tim
       await exited;
       children.delete(child);
     }
+  });
+});
+
+
+test('later completed slots wait and drain in scheduled order', async () => {
+  await withMonitor(async (monitor, persist) => {
+    const firstAt = new Date(Date.now() - 10000), secondAt = new Date(Date.now() - 5000);
+    const first = await seed({ monitorId: monitor.id, scheduledAt: firstAt, reconcileAfter: new Date(Date.now() + 60000) });
+    const second = await seed({ monitorId: monitor.id, scheduledAt: secondAt });
+    await persist({ executionId: second.id, checkStatus: 'UP' });
+    let saved = await prisma.monitor.findUniqueOrThrow({ where: { id: monitor.id } });
+    assert.equal(saved.lastAppliedScheduledAt, null);
+    assert.equal(await prisma.check.count({ where: { executionId: second.id, appliedAt: null } }), 1);
+    await persist({ executionId: first.id, checkStatus: 'DOWN', statusCode: 503 });
+    saved = await prisma.monitor.findUniqueOrThrow({ where: { id: monitor.id } });
+    assert.deepEqual(saved.lastAppliedScheduledAt, secondAt);
+    assert.equal(saved.status, 'UP');
+    assert.equal(saved.consecutiveFailures, 0);
+    assert.equal(await prisma.check.count({ where: { appliedAt: { not: null } } }), 2);
+  });
+});
+
+test('expires unresolved earlier slots, resets the failure streak, then applies later results', async () => {
+  await withMonitor(async (monitor, persist) => {
+    await persist({ checkStatus: 'DOWN' });
+    await persist({ checkStatus: 'DOWN' });
+    await prisma.monitor.update({ where: { id: monitor.id }, data: { lastAppliedScheduledAt: new Date(Date.now() - 20000) } });
+    const missingAt = new Date(Date.now() - 10000), laterAt = new Date(Date.now() - 5000);
+    const missing = await seed({ monitorId: monitor.id, scheduledAt: missingAt, reconcileAfter: new Date(0), applicationDeadline: new Date(0) });
+    const later = await seed({ monitorId: monitor.id, scheduledAt: laterAt });
+    await persist({ executionId: later.id, checkStatus: 'DOWN', statusCode: 503 });
+    const expired = await prisma.pendingCheck.findUniqueOrThrow({ where: { id: missing.id } });
+    assert.equal(expired.outcome, 'MISSED');
+    const saved = await prisma.monitor.findUniqueOrThrow({ where: { id: monitor.id } });
+    assert.equal(saved.consecutiveFailures, 1);
+    assert.deepEqual(saved.lastAppliedScheduledAt, laterAt);
+    assert.equal(saved.status, 'DOWN');
+  });
+});
+
+test('older results are retained but cannot overwrite a newer applied slot', async () => {
+  await withMonitor(async (monitor, persist) => {
+    const olderAt = new Date(Date.now() - 20000), newerAt = new Date(Date.now() - 10000);
+    await prisma.monitor.update({ where: { id: monitor.id }, data: { lastAppliedScheduledAt: newerAt, status: 'UP' } });
+    const older = await seed({ monitorId: monitor.id, scheduledAt: olderAt });
+    await persist({ executionId: older.id, checkStatus: 'DOWN', statusCode: 503 });
+    const saved = await prisma.monitor.findUniqueOrThrow({ where: { id: monitor.id } });
+    assert.deepEqual(saved.lastAppliedScheduledAt, newerAt);
+    assert.equal(saved.status, 'UP');
+    assert.equal(saved.consecutiveFailures, 0);
+    assert.equal(await prisma.check.count({ where: { executionId: older.id } }), 1);
+    assert.equal(await prisma.check.count({ where: { executionId: older.id, appliedAt: null } }), 1);
+  });
+});
+
+
+async function saveScheduled(execution, status = 'DOWN') {
+  return require('../../apps/worker/dist/processor/resultPersist').persistResult({
+    executionId: execution.id, monitorId: execution.monitorId, checkStatus: status,
+    statusCode: status === 'UP' ? 200 : 503, responseTime: 10, error: null, failureReason: null,
+  });
+}
+const application = () => require('../../apps/worker/dist/processor/application');
+
+test('completion survives a crash before application and duplicate recovery applies once', async () => {
+  await withMonitor(async monitor => {
+    const execution = await seed({ monitorId: monitor.id });
+    await saveScheduled(execution);
+    assert.equal((await prisma.pendingCheck.findUniqueOrThrow({ where: { id: execution.id } })).outcome, 'COMPLETED');
+    assert.equal((await prisma.monitor.findUniqueOrThrow({ where: { id: monitor.id } })).status, 'PENDING');
+    assert.equal((await prisma.check.findUniqueOrThrow({ where: { executionId: execution.id } })).applicationState, 'PENDING');
+    await Promise.all(Array.from({ length: 10 }, () => application().drainMonitor(monitor.id)));
+    assert.equal((await prisma.monitor.findUniqueOrThrow({ where: { id: monitor.id } })).consecutiveFailures, 1);
+    assert.equal((await prisma.check.findUniqueOrThrow({ where: { executionId: execution.id } })).applicationState, 'APPLIED');
+    assert.equal(await saveScheduled(execution), false);
+  });
+});
+
+test('only a contiguous prefix drains across multiple missing slots and compressed ranges', async () => {
+  await withMonitor(async monitor => {
+    const base = Date.now() - 300000;
+    const slots = [];
+    for (let i = 0; i < 4; i++) slots.push(await seed({ monitorId: monitor.id,
+      scheduledAt: new Date(base + i * 60000), applicationDeadline: new Date(Date.now() + 60000) }));
+    await saveScheduled(slots[3]);
+    await prisma.pendingCheck.update({ where: { id: slots[0].id }, data: { applicationDeadline: new Date(0) } });
+    await application().drainMonitor(monitor.id);
+    assert.equal((await prisma.pendingCheck.findUniqueOrThrow({ where: { id: slots[0].id } })).outcome, 'MISSED');
+    assert.equal((await prisma.monitor.findUniqueOrThrow({ where: { id: monitor.id } })).status, 'PENDING');
+    await prisma.pendingCheck.update({ where: { id: slots[1].id }, data: { outcome: 'FAILED' } });
+    await prisma.pendingCheck.update({ where: { id: slots[2].id }, data: { outcome: 'MISSED', missedSlots: 1, intervalSeconds: 60 } });
+    await application().recoverApplications();
+    assert.equal((await prisma.monitor.findUniqueOrThrow({ where: { id: monitor.id } })).consecutiveFailures, 1);
+    const range = await seed({ monitorId: monitor.id, scheduledAt: new Date(base + 240000), missedSlots: 3, intervalSeconds: 60, outcome: 'MISSED' });
+    await application().drainMonitor(monitor.id);
+    const state = await prisma.monitor.findUniqueOrThrow({ where: { id: monitor.id } });
+    assert.equal(state.consecutiveFailures, 0);
+    assert.equal(state.lastAppliedScheduledAt.getTime(), range.scheduledAt.getTime() + 120000);
+    assert.equal(await prisma.incident.count({ where: { monitorId: monitor.id } }), 0);
+  });
+});
+
+test('late observations stay historical and fixed deadlines do not move on retry', async () => {
+  await withMonitor(async monitor => {
+    const execution = await seed({ monitorId: monitor.id, applicationDeadline: new Date(0) });
+    await require('../../apps/worker/dist/processor/execution').startExecution(execution.id);
+    assert.equal((await prisma.pendingCheck.findUniqueOrThrow({ where: { id: execution.id } })).applicationDeadline.getTime(), 0);
+    await Promise.all([saveScheduled(execution), application().drainMonitor(monitor.id)]);
+    await application().drainMonitor(monitor.id);
+    const check = await prisma.check.findUniqueOrThrow({ where: { executionId: execution.id } });
+    assert.equal(check.applicationState, 'SKIPPED');
+    assert.equal((await prisma.pendingCheck.findUniqueOrThrow({ where: { id: execution.id } })).outcome, 'MISSED');
+    assert.equal((await prisma.monitor.findUniqueOrThrow({ where: { id: monitor.id } })).status, 'PENDING');
+  });
+});
+
+test('new-format jobs missing their ledger cannot fall back to legacy application', async () => {
+  await withMonitor(async monitor => {
+    await assert.rejects(saveScheduled({ id: randomUUID(), monitorId: monitor.id }), /Missing execution/);
+    await assert.rejects(require('../../apps/worker/dist/processor/processCheck').processCheck({
+      id: randomUUID(), data: { checkId: randomUUID(), monitorId: monitor.id, url: monitor.url },
+    }, async () => { throw new Error('must not probe'); }), /Missing execution/);
+    assert.equal(await prisma.check.count({ where: { monitorId: monitor.id } }), 0);
+  });
+});
+
+test('startup and periodic recovery progress without Redis or new observations', { timeout: 30000 }, async () => {
+  await withMonitor(async monitor => {
+    const first = await seed({ monitorId: monitor.id, scheduledAt: new Date(Date.now() - 1000) });
+    await saveScheduled(first, 'UP');
+    const child = fork(path.join(root, 'apps/worker/dist/index.js'), [], {
+      cwd: root, env: { ...process.env, REDIS_URL: 'redis://127.0.0.1:1' }, execArgv: [], stdio: 'ignore',
+    });
+    children.add(child);
+    try {
+      await until(() => prisma.pendingCheck.findUniqueOrThrow({ where: { id: first.id } }), row => row.applicationState === 'APPLIED', 'Startup recovery failed');
+      const expired = await seed({ monitorId: monitor.id, scheduledAt: new Date(), applicationDeadline: new Date(0) });
+      await until(() => prisma.pendingCheck.findUniqueOrThrow({ where: { id: expired.id } }), row => row.applicationState === 'SKIPPED', 'Periodic recovery failed');
+    } finally {
+      const exited = new Promise(resolve => child.once('exit', resolve)); child.kill(); await exited; children.delete(child);
+    }
+  });
+});
+
+test('ordering migration preserves verified history and rejects ambiguous execution metadata', async () => {
+  const { readFile } = require('node:fs/promises');
+  const migration = await readFile(path.join(root, 'packages/database/prisma/migrations/20261217030000_order_check_results/migration.sql'), 'utf8');
+  const schema = 'migration_test';
+  const setup = `CREATE SCHEMA ${schema}; SET search_path TO ${schema};
+    CREATE TABLE "Monitor" (id text PRIMARY KEY);
+    CREATE TABLE "Check" (id text PRIMARY KEY, "executionId" text, "checkedAt" timestamp);
+    CREATE TABLE "PendingCheck" (id text PRIMARY KEY, "monitorId" text, outcome text, "scheduledAt" timestamp, "claimedAt" timestamp);
+    INSERT INTO "Monitor" VALUES ('monitor');
+    INSERT INTO "PendingCheck" VALUES ('done', 'monitor', 'COMPLETED', '2026-01-01', '2026-01-01'), ('waiting', 'monitor', NULL, '2026-01-02', '2026-01-02');
+    INSERT INTO "Check" VALUES ('history', 'done', '2026-01-01'), ('legacy', NULL, '2025-01-01');`;
+  try {
+    await docker('exec', postgresName, 'psql', '-U', 'postgres', '-v', 'ON_ERROR_STOP=1', '-c', setup);
+    await docker('exec', postgresName, 'psql', '-U', 'postgres', '-v', 'ON_ERROR_STOP=1', '-c', `SET search_path TO ${schema}; ` + migration);
+    const result = await docker('exec', postgresName, 'psql', '-U', 'postgres', '-At', '-c', `SET search_path TO ${schema}; SELECT count(*) FROM "Check" WHERE "applicationState"='APPLIED'; SELECT "applicationState" FROM "PendingCheck" WHERE id='waiting'; SELECT "lastAppliedScheduledAt"::date FROM "Monitor";`);
+    assert.match(result, /2\s+PENDING\s+2026-01-01/);
+  } finally { await docker('exec', postgresName, 'psql', '-U', 'postgres', '-c', `DROP SCHEMA IF EXISTS ${schema} CASCADE`); }
+  try {
+    await docker('exec', postgresName, 'psql', '-U', 'postgres', '-v', 'ON_ERROR_STOP=1', '-c', setup + ` UPDATE "PendingCheck" SET "scheduledAt"=NULL WHERE id='waiting';`);
+    await assert.rejects(docker('exec', postgresName, 'psql', '-U', 'postgres', '-v', 'ON_ERROR_STOP=1', '-c', `SET search_path TO ${schema}; ` + migration), /Ambiguous history/);
+    const result = await docker('exec', postgresName, 'psql', '-U', 'postgres', '-At', '-c', `SELECT count(*) FROM ${schema}."Check";`);
+    assert.equal(result, '2');
+  } finally { await docker('exec', postgresName, 'psql', '-U', 'postgres', '-c', `DROP SCHEMA IF EXISTS ${schema} CASCADE`); }
+});
+
+
+test('three out-of-order observations apply by slot rather than completion time', async () => {
+  await withMonitor(async monitor => {
+    const base = Date.now() - 30000;
+    const slots = [];
+    for (let i = 0; i < 3; i++) slots.push(await seed({ monitorId: monitor.id, scheduledAt: new Date(base + i * 1000) }));
+    await saveScheduled(slots[2], 'DOWN');
+    await saveScheduled(slots[0], 'DOWN');
+    await Promise.all([application().drainMonitor(monitor.id), application().drainMonitor(monitor.id)]);
+    assert.equal((await prisma.monitor.findUniqueOrThrow({ where: { id: monitor.id } })).consecutiveFailures, 1);
+    await saveScheduled(slots[1], 'UP');
+    await application().drainMonitor(monitor.id);
+    const state = await prisma.monitor.findUniqueOrThrow({ where: { id: monitor.id } });
+    assert.equal(state.status, 'DOWN');
+    assert.equal(state.consecutiveFailures, 1);
+    assert.deepEqual(state.lastAppliedScheduledAt, slots[2].scheduledAt);
+    assert.equal(await prisma.incident.count({ where: { monitorId: monitor.id } }), 0);
+  });
+});
+
+test('application recovery bounds each monitor batch and continues on the next pass', async () => {
+  await withMonitor(async monitor => {
+    const base = Date.now() - 200000;
+    await prisma.pendingCheck.createMany({ data: Array.from({ length: 101 }, (_, i) => ({
+      monitorId: monitor.id, url: monitor.url, scheduledAt: new Date(base + i * 1000), applicationDeadline: new Date(0),
+    })) });
+    await application().drainMonitor(monitor.id);
+    assert.equal(await prisma.pendingCheck.count({ where: { monitorId: monitor.id, applicationState: 'SKIPPED' } }), 100);
+    await application().recoverApplications();
+    assert.equal(await prisma.pendingCheck.count({ where: { monitorId: monitor.id, applicationState: 'PENDING' } }), 0);
   });
 });

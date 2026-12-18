@@ -16,6 +16,7 @@ import { type MonitorCheckJob } from 'shared';
 import { env } from './config/env';
 import { finishExecution } from './processor/execution';
 import { processCheck } from './processor/processCheck';
+import { recoverApplications } from './processor/application';
 import { drainPendingAlerts } from './processor/alertOutbox';
 
 const worker = new Worker<MonitorCheckJob>(QUEUE_NAMES.MONITOR_CHECKS, job => processCheck(job), {
@@ -24,6 +25,9 @@ const worker = new Worker<MonitorCheckJob>(QUEUE_NAMES.MONITOR_CHECKS, job => pr
 });
 
 const publishAlerts = () => drainPendingAlerts().catch(error => console.error('Alert publication failed:', error));
+const recoverResults = () => recoverApplications().catch(error => console.error('Application recovery failed:', error));
+void recoverResults();
+setInterval(recoverResults, 5000);
 void publishAlerts();
 setInterval(publishAlerts, 5000);
 

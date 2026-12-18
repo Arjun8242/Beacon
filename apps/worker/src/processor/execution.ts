@@ -8,7 +8,8 @@ export async function startExecution(checkId: string): Promise<boolean> {
   `;
   if (rows.length) return true;
   const existing = await prisma.pendingCheck.findUnique({ where: { id: checkId }, select: { id: true } });
-  return !existing; // Legacy jobs published before execution history was retained.
+  if (!existing) throw new Error('Missing execution ledger record');
+  return false;
 }
 
 export async function finishExecution(checkId: string, outcome: 'COMPLETED' | 'FAILED'): Promise<void> {

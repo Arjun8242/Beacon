@@ -43,6 +43,7 @@ model Monitor {
   status           MonitorStatus @default(PENDING)
   lastCheckedAt    DateTime?
   consecutiveFailures Int       @default(0)
+  lastAppliedScheduledAt DateTime?
   latestResponseTime Int?     
   nextCheckAt      DateTime      @default(now())
   createdAt        DateTime      @default(now())
@@ -66,6 +67,8 @@ model Check {
   error        String?
   failureReason String?  
   checkedAt    DateTime    @default(now())
+  appliedAt    DateTime?
+  applicationState String @default("PENDING")
 
   @@index([monitorId, checkedAt])
 }
@@ -114,8 +117,11 @@ model PendingCheck {
   completedAt DateTime?
   outcome String?
   reconcileAfter DateTime @default(now())
+  applicationDeadline DateTime @default(dbgenerated("(CURRENT_TIMESTAMP + interval '5 minutes')"))
+  applicationState String @default("PENDING")
 
   @@index([outcome, reconcileAfter])
+  @@index([monitorId, scheduledAt])
 }
 
 

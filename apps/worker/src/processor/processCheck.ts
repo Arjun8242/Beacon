@@ -5,6 +5,7 @@ import { MonitorCheckJobSchema, type MonitorCheckJob } from 'shared';
 import { startExecution } from './execution';
 import { runCheck } from './checkRunner';
 import { persistResult } from './resultPersist';
+import { drainMonitor } from './application';
 
 type CheckJob = Pick<Job<MonitorCheckJob>, 'id' | 'data'>;
 
@@ -24,6 +25,7 @@ export async function processCheck(job: CheckJob, probe = runCheck): Promise<voi
       statusCode: result.statusCode, responseTime: result.responseTime, failureReason: result.failureReason,
     }));
   }
+  await drainMonitor(monitorId);
   // Invalidation is safe to repeat and cannot overwrite a newer cached status.
   await redisConnection.del(`status:${monitorId}`, `failures:${monitorId}`);
 }
