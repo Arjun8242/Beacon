@@ -72,3 +72,38 @@ it('honors the deadline while DNS is pending', async () => {
   vi.spyOn(dns, 'lookup').mockImplementation(() => {});
   await expect(probeStatus('http://target.test', AbortSignal.timeout(20))).rejects.toMatchObject({ name: 'AbortError' });
 });
+
+
+it('closes a streaming response before returning its status', async () => {
+  let connectionClosed!: () => void;
+  const closed = new Promise<void>(resolve => { connectionClosed = resolve; });
+  const server = http.createServer((_req, response) => {
+    response.writeHead(200);
+    response.write('still streaming');
+  });
+  server.on('connection', socket => socket.once('close', connectionClosed));
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as AddressInfo).port;
+  vi.spyOn(http.Agent.prototype, 'createConnection').mockImplementation(() => net.connect(port, '127.0.0.1'));
+  try {
+    await expect(probeStatus(`http://8.8.8.8:${port}/`, AbortSignal.timeout(1000))).resolves.toBe(200);
+    await expect(Promise.race([closed.then(() => 'closed'), new Promise(resolve => setTimeout(() => resolve('open'), 500))])).resolves.toBe('closed');
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+
+it('stops waiting when response headers exceed the total deadline', async () => {
+  const server = http.createServer(() => {});
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as AddressInfo).port;
+  vi.spyOn(http.Agent.prototype, 'createConnection').mockImplementation(() => net.connect(port, '127.0.0.1'));
+  try {
+    await expect(probeStatus(`http://8.8.8.8:${port}/`, AbortSignal.timeout(30)))
+      .rejects.toMatchObject({ name: 'AbortError' });
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});

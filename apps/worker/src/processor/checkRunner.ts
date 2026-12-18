@@ -42,7 +42,7 @@ function classifyError(err: unknown): { reason: FailureReason; message: string }
 }
 
 export async function runCheck(url: string): Promise<CheckResult> {
-  const startTime = Date.now();
+  const startTime = performance.now();
 
   let statusCode: number | null = null;
   let error: string | null = null;
@@ -72,7 +72,7 @@ export async function runCheck(url: string): Promise<CheckResult> {
     error = classified.message;
   }
 
-  const responseTime = Date.now() - startTime;
+  const responseTime = Math.round(performance.now() - startTime);
 
   return { statusCode, responseTime, error, checkStatus, failureReason };
 }

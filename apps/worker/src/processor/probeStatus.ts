@@ -59,8 +59,9 @@ export async function probeStatus(rawUrl: string, signal: AbortSignal): Promise<
   const transport = url.protocol === 'https:' ? https : http;
   return new Promise((resolve, reject) => {
     const request = transport.get(url, { agent: false, lookup: publicLookup, signal }, response => {
-      resolve(response.statusCode!);
+      const status = response.statusCode!;
       response.destroy();
+      resolve(status);
     });
     request.on('error', reject);
     request.on('close', () => reject(new Error('Connection closed before response')));
