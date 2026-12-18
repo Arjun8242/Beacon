@@ -79,6 +79,7 @@ export type CreateMonitorDTO = z.infer<typeof CreateMonitorSchema>;//reads the C
 
 export const MonitorCheckJobSchema = z.object({
   checkId: z.string().uuid().optional(),
+  configVersion: z.number().int().positive().optional(),
   monitorId: z.string().min(1),
   url: z.string().url().regex(/^https?:\/\//i),
 });

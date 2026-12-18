@@ -152,7 +152,7 @@ describe('monitor routes', () => {
 
     expect(response.status).toBe(200);
     expect(prisma.monitor.update).toHaveBeenCalledWith(
-      expect.objectContaining({ data: { interval: 120 } })
+      expect.objectContaining({ data: { interval: 120, configVersion: { increment: 1 } } })
     );
   });
 

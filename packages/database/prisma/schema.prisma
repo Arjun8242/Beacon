@@ -40,6 +40,7 @@ model Monitor {
   method           String        @default("GET")
   interval         Int           @default(60)
   active           Boolean       @default(true)
+  configVersion    Int           @default(1)
   status           MonitorStatus @default(PENDING)
   lastCheckedAt    DateTime?
   consecutiveFailures Int       @default(0)
@@ -109,6 +110,7 @@ model PendingCheck {
   claimedAt DateTime @default(now())
   scheduledAt DateTime?
   intervalSeconds Int?
+  configVersion Int @default(1)
   missedSlots BigInt @default(0)
   leaseToken String?
   leaseUntil DateTime?

@@ -10,7 +10,7 @@ export async function drainStaleOutbox(): Promise<number> {
   draining = true;
   const token = randomUUID();
   try {
-    const rows = await prisma.$queryRaw<{ id: string; monitorId: string; url: string; ageMs: number }[]>`
+    const rows = await prisma.$queryRaw<{ id: string; monitorId: string; url: string; configVersion: number; ageMs: number }[]>`
       WITH available AS (
         SELECT id FROM "PendingCheck"
         WHERE outcome IS NULL AND "publishedAt" IS NULL AND "startedAt" IS NULL
@@ -22,7 +22,7 @@ export async function drainStaleOutbox(): Promise<number> {
       UPDATE "PendingCheck" p
       SET "leaseToken" = ${token}, "leaseUntil" = NOW() + (60 + random() * 30) * INTERVAL '1 second'
       FROM available WHERE p.id = available.id
-      RETURNING p.id, p."monitorId", p.url,
+      RETURNING p.id, p."monitorId", p.url, p."configVersion",
         EXTRACT(EPOCH FROM (NOW() - p."claimedAt"))::double precision * 1000 AS "ageMs"
     `;
     if (!rows.length) return 0;
@@ -33,7 +33,7 @@ export async function drainStaleOutbox(): Promise<number> {
       oldestClaimedAgeMs: Math.max(0, ...rows.map(row => row.ageMs)),
     }));
     await addCheckJobsBulk(rows.map(row => ({
-      checkId: row.id, monitorId: row.monitorId, url: row.url,
+      checkId: row.id, monitorId: row.monitorId, url: row.url, configVersion: row.configVersion,
     })));
     const acknowledged = await prisma.$executeRaw`
       UPDATE "PendingCheck" SET "publishedAt" = COALESCE("publishedAt", NOW()),

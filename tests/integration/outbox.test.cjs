@@ -99,6 +99,7 @@ before(async () => {
   process.env.DATABASE_URL = 'postgresql://postgres:' + password + '@127.0.0.1:' + pgPort + '/postgres';
   process.env.REDIS_URL = 'redis://127.0.0.1:' + redisPort;
   process.env.OUTBOX_BATCH_SIZE = '2';
+  process.env.JWT_SECRET = 'isolated-integration-secret';
 
   await until(async () => {
     try { await docker('exec', postgresName, 'pg_isready', '-U', 'postgres'); return true; }
@@ -883,5 +884,49 @@ test('pause and immediate resume cannot replay queued or saved work', async () =
     assert.equal((await prisma.pendingCheck.findUniqueOrThrow({ where: { id: queued.id } })).outcome, 'CANCELLED');
     assert.equal((await prisma.check.findUniqueOrThrow({ where: { executionId: saved.id } })).applicationState, 'SKIPPED');
     assert.equal((await prisma.monitor.findUniqueOrThrow({ where: { id: monitor.id } })).status, 'PENDING');
+  });
+});
+
+test('URL change invalidates a queued job before probe', async () => {
+  const { update } = require('../../apps/api/dist/monitorService');
+  const { processCheck } = require('../../apps/worker/dist/processor/processCheck');
+  await withMonitor(async monitor => {
+    const execution = await seed({ monitorId: monitor.id, url: monitor.url });
+    await update(monitor.id, monitor.userId, { url: 'https://new.example.test' });
+    let probes = 0;
+    await processCheck({ id: execution.id, data: { checkId: execution.id, monitorId: monitor.id, url: monitor.url, configVersion: 1 } }, async () => { probes++; throw Error('unexpected'); });
+    assert.equal(probes, 0);
+    assert.equal((await prisma.pendingCheck.findUniqueOrThrow({ where: { id: execution.id } })).outcome, 'CANCELLED');
+  });
+});
+
+test('interval change during probe cannot persist an old result', async () => {
+  const { update } = require('../../apps/api/dist/monitorService');
+  const { processCheck } = require('../../apps/worker/dist/processor/processCheck');
+  await withMonitor(async monitor => {
+    const execution = await seed({ monitorId: monitor.id, url: monitor.url });
+    await processCheck({ id: execution.id, data: { checkId: execution.id, monitorId: monitor.id, url: monitor.url, configVersion: 1 } }, async () => {
+      await update(monitor.id, monitor.userId, { interval: 120 });
+      return { checkStatus: 'DOWN', statusCode: 503, responseTime: 10, error: null, failureReason: null };
+    });
+    assert.equal(await prisma.check.count({ where: { executionId: execution.id } }), 0);
+    assert.equal((await prisma.pendingCheck.findUniqueOrThrow({ where: { id: execution.id } })).outcome, 'CANCELLED');
+  });
+});
+
+test('name edits keep the version and fresh scheduler work uses the new version', async () => {
+  const { update } = require('../../apps/api/dist/monitorService');
+  await withMonitor(async monitor => {
+    await update(monitor.id, monitor.userId, { name: 'Renamed' });
+    assert.equal((await prisma.monitor.findUniqueOrThrow({ where: { id: monitor.id } })).configVersion, 1);
+    await update(monitor.id, monitor.userId, { url: 'https://new.example.test' });
+    const changed = await prisma.monitor.findUniqueOrThrow({ where: { id: monitor.id } });
+    assert.equal(changed.configVersion, 2);
+    await prisma.monitor.update({ where: { id: monitor.id }, data: { nextCheckAt: new Date(0) } });
+    const scheduler = require('../../apps/scheduler/dist/scheduler');
+    try { await scheduler.claimAndOutbox(); } finally { clearInterval(scheduler.schedulerTimer); }
+    const pending = await prisma.pendingCheck.findFirstOrThrow({ where: { monitorId: monitor.id, outcome: null } });
+    assert.equal(pending.configVersion, 2);
+    assert.equal(pending.url, changed.url);
   });
 });

@@ -18,3 +18,12 @@ export async function finishExecution(checkId: string, outcome: 'COMPLETED' | 'F
     WHERE id = ${checkId} AND outcome IS NULL
   `;
 }
+
+
+export async function cancelStaleExecution(checkId: string, monitorId: string): Promise<void> {
+  await prisma.$transaction(async tx => {
+    await tx.$queryRaw`SELECT id FROM "Monitor" WHERE id = ${monitorId} FOR UPDATE`;
+    await tx.pendingCheck.updateMany({ where: { id: checkId, monitorId, applicationState: 'PENDING' },
+      data: { outcome: 'CANCELLED', completedAt: new Date(), applicationState: 'SKIPPED' } });
+  });
+}

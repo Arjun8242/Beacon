@@ -149,7 +149,7 @@ export async function claimAndOutbox(): Promise<ClaimedMonitor[]> {
     // Single raw-SQL transaction: claim → update nextCheckAt → insert outbox
     const claimed = await prisma.$queryRaw<ClaimedMonitor[]>`
       WITH due AS (
-        SELECT id, url, interval, "nextCheckAt",
+        SELECT id, url, interval, "configVersion", "nextCheckAt",
           FLOOR(EXTRACT(EPOCH FROM (NOW() - "nextCheckAt")) / interval)::bigint AS skipped
         FROM "Monitor"
         WHERE "active" = true AND "nextCheckAt" <= NOW()
@@ -163,18 +163,18 @@ export async function claimAndOutbox(): Promise<ClaimedMonitor[]> {
         FROM due
         WHERE m.id = due.id
         RETURNING m.id AS "monitorId", m.url, due."nextCheckAt" AS original,
-          due.interval, due.skipped
+          due.interval, due.skipped, due."configVersion"
       )
       INSERT INTO "PendingCheck" (
         id, "monitorId", url, "claimedAt", "scheduledAt", "intervalSeconds",
-        "missedSlots", outcome, "completedAt"
+        "missedSlots", "configVersion", outcome, "completedAt"
       )
       SELECT gen_random_uuid(), "monitorId", url, NOW(),
-        original + skipped * make_interval(secs => interval), interval, 0, NULL, NULL
+        original + skipped * make_interval(secs => interval), interval, 0, "configVersion", NULL, NULL
       FROM updated
       UNION ALL
       SELECT gen_random_uuid(), "monitorId", url, NOW(),
-        original, interval, skipped, 'MISSED', NOW()
+        original, interval, skipped, "configVersion", 'MISSED', NOW()
       FROM updated WHERE skipped > 0
       RETURNING id, "monitorId", url;
     `;
@@ -216,6 +216,6 @@ async function tick() {
   }
 }
 
-setInterval(tick, env.SCHEDULER_INTERVAL_MS);
+export const schedulerTimer = setInterval(tick, env.SCHEDULER_INTERVAL_MS);
 
 console.log(JSON.stringify({ event: 'scheduler_started', intervalMs: env.SCHEDULER_INTERVAL_MS }));
