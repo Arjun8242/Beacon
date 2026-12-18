@@ -15,6 +15,8 @@ export async function processCheck(job: CheckJob, probe = runCheck): Promise<voi
   const { checkId, monitorId, url } = parsed.data;
   if (!checkId && !job.id) throw new UnrecoverableError('Missing check execution identity');
   const executionId = checkId ?? `legacy:${job.id}`;
+  const monitor = await prisma.monitor.findUnique({ where: { id: monitorId }, select: { active: true } });
+  if (!monitor?.active) { await drainMonitor(monitorId); return; }
   const existing = await prisma.check.findUnique({ where: { executionId }, select: { monitorId: true } });
   if (existing && existing.monitorId !== monitorId) throw new UnrecoverableError('Execution monitor mismatch');
   if (!existing && (!checkId || await startExecution(checkId))) {

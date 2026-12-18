@@ -75,9 +75,19 @@ export async function remove(monitorId: string, userId: string) {
 
 export async function pause(monitorId: string, userId: string) {
   await findOwned(monitorId, userId);
-  return prisma.monitor.update({
-    where: { id: monitorId },
-    data: { active: false, status: MonitorStatus.PAUSED },
+  return prisma.$transaction(async tx => {
+    const monitor = await tx.monitor.update({
+      where: { id: monitorId }, data: { active: false, status: MonitorStatus.PAUSED },
+    });
+    await tx.pendingCheck.updateMany({ where: { monitorId, applicationState: 'PENDING' },
+      data: { applicationState: 'SKIPPED' } });
+    await tx.$executeRaw`
+      UPDATE "PendingCheck" SET outcome = 'CANCELLED', "completedAt" = NOW()
+      WHERE "monitorId" = ${monitorId} AND "applicationState" = 'SKIPPED' AND outcome IS NULL
+    `;
+    await tx.check.updateMany({ where: { monitorId, applicationState: 'PENDING' },
+      data: { applicationState: 'SKIPPED' } });
+    return monitor;
   });
 }
 

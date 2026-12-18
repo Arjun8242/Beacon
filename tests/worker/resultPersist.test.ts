@@ -4,7 +4,7 @@ const mocks = vi.hoisted(() => ({ create: vi.fn(), update: vi.fn(), find: vi.fn(
 vi.mock('database', () => ({ prisma: {
   $transaction: async (run: (tx: unknown) => Promise<unknown>) => run({
     $queryRaw: mocks.query, check: { create: mocks.create, findUnique: mocks.find, update: vi.fn() },
-    monitor: { update: mocks.update, findUniqueOrThrow: vi.fn().mockResolvedValue({ lastAppliedScheduledAt: null }) }, pendingCheck: { updateMany: mocks.finish },
+    monitor: { update: mocks.update, findUniqueOrThrow: vi.fn().mockResolvedValue({ lastAppliedScheduledAt: null, active: true }) }, pendingCheck: { updateMany: mocks.finish },
   }),
 } }));
 vi.mock('../../apps/worker/src/processor/incidentDetect', () => ({ detectIncident: vi.fn().mockResolvedValue(null) }));
@@ -14,7 +14,7 @@ import { persistResult } from '../../apps/worker/src/processor/resultPersist';
 beforeEach(() => {
   vi.resetAllMocks();
   vi.mocked(detectIncident).mockResolvedValue(null);
-  mocks.query.mockResolvedValueOnce([{ lastAppliedScheduledAt: null }]).mockResolvedValue([]);
+  mocks.query.mockResolvedValueOnce([{ lastAppliedScheduledAt: null, active: true }]).mockResolvedValue([]);
   mocks.find.mockResolvedValue(null);
   mocks.update.mockResolvedValue({ consecutiveFailures: 0 });
 });

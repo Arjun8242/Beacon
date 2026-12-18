@@ -15,10 +15,23 @@ export async function applyObservation(tx: Prisma.TransactionClient, check: Chec
 
 export async function drainMonitor(monitorId: string) {
   await prisma.$transaction(async tx => {
-    const monitors = await tx.$queryRaw<{ lastAppliedScheduledAt: Date | null }[]>`
-      SELECT "lastAppliedScheduledAt" FROM "Monitor" WHERE id = ${monitorId} FOR UPDATE
+    const monitors = await tx.$queryRaw<{ lastAppliedScheduledAt: Date | null; active: boolean }[]>`
+      SELECT "lastAppliedScheduledAt", active FROM "Monitor" WHERE id = ${monitorId} FOR UPDATE
     `;
     if (!monitors.length) return;
+    if (!monitors[0].active) {
+      await tx.$executeRaw`
+        UPDATE "PendingCheck" SET "applicationState" = 'SKIPPED',
+          outcome = CASE WHEN outcome IS NULL THEN 'CANCELLED' ELSE outcome END,
+          "completedAt" = COALESCE("completedAt", NOW())
+        WHERE "monitorId" = ${monitorId} AND "applicationState" = 'PENDING'
+      `;
+      await tx.$executeRaw`
+        UPDATE "Check" SET "applicationState" = 'SKIPPED'
+        WHERE "monitorId" = ${monitorId} AND "applicationState" = 'PENDING'
+      `;
+      return;
+    }
     let cursor = monitors[0].lastAppliedScheduledAt;
     for (let i = 0; i < 100; i++) {
       const rows = await tx.$queryRaw<(import('database').PendingCheck & { expired: boolean })[]>`

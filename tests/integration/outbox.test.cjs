@@ -294,7 +294,7 @@ async function withMonitor(run) {
   try {
     const monitor = await prisma.monitor.create({ data: {
       userId: user.id, name: 'Persistence test', slug: randomUUID(),
-      url: 'https://controlled.example.test', active: false,
+      url: 'https://controlled.example.test', active: true,
     } });
     const { persistResult } = require('../../apps/worker/dist/processor/resultPersist.js');
     await run(monitor, async result => { const inserted = await persistResult({
@@ -822,5 +822,66 @@ test('application recovery bounds each monitor batch and continues on the next p
     assert.equal(await prisma.pendingCheck.count({ where: { monitorId: monitor.id, applicationState: 'SKIPPED' } }), 100);
     await application().recoverApplications();
     assert.equal(await prisma.pendingCheck.count({ where: { monitorId: monitor.id, applicationState: 'PENDING' } }), 0);
+  });
+});
+
+
+test('paused monitors skip probes and leave their status unchanged', async () => {
+  const { processCheck } = require('../../apps/worker/dist/processor/processCheck');
+  await withMonitor(async monitor => {
+    const execution = await seed({ monitorId: monitor.id });
+    await prisma.monitor.update({ where: { id: monitor.id }, data: { active: false, status: 'PAUSED' } });
+    let probes = 0;
+    await processCheck({ id: execution.id, data: { checkId: execution.id, monitorId: monitor.id, url: monitor.url } }, async () => { probes++; throw new Error('unexpected probe'); });
+    assert.equal(probes, 0);
+    assert.equal(await prisma.check.count({ where: { monitorId: monitor.id } }), 0);
+    assert.equal((await prisma.monitor.findUniqueOrThrow({ where: { id: monitor.id } })).status, 'PAUSED');
+    assert.equal((await prisma.pendingCheck.findUniqueOrThrow({ where: { id: execution.id } })).outcome, 'CANCELLED');
+  });
+});
+
+test('pause during a probe prevents persistence and incident effects', async () => {
+  const { processCheck } = require('../../apps/worker/dist/processor/processCheck');
+  await withMonitor(async monitor => {
+    const execution = await seed({ monitorId: monitor.id });
+    await processCheck({ id: execution.id, data: { checkId: execution.id, monitorId: monitor.id, url: monitor.url } }, async () => {
+      await prisma.monitor.update({ where: { id: monitor.id }, data: { active: false, status: 'PAUSED' } });
+      return { checkStatus: 'DOWN', statusCode: 503, responseTime: 10, error: null, failureReason: null };
+    });
+    assert.equal(await prisma.check.count({ where: { monitorId: monitor.id } }), 0);
+    assert.equal(await prisma.incident.count({ where: { monitorId: monitor.id } }), 0);
+    assert.equal((await prisma.monitor.findUniqueOrThrow({ where: { id: monitor.id } })).status, 'PAUSED');
+    assert.equal((await prisma.pendingCheck.findUniqueOrThrow({ where: { id: execution.id } })).outcome, 'CANCELLED');
+  });
+});
+
+test('pause skips saved but unapplied results and later resume cannot replay them', async () => {
+  await withMonitor(async monitor => {
+    const execution = await seed({ monitorId: monitor.id });
+    await saveScheduled(execution, 'DOWN');
+    await prisma.monitor.update({ where: { id: monitor.id }, data: { active: false, status: 'PAUSED' } });
+    await application().recoverApplications();
+    assert.equal((await prisma.check.findUniqueOrThrow({ where: { executionId: execution.id } })).applicationState, 'SKIPPED');
+    assert.equal((await prisma.monitor.findUniqueOrThrow({ where: { id: monitor.id } })).status, 'PAUSED');
+    await prisma.monitor.update({ where: { id: monitor.id }, data: { active: true, status: 'PENDING' } });
+    await application().drainMonitor(monitor.id);
+    assert.equal((await prisma.monitor.findUniqueOrThrow({ where: { id: monitor.id } })).status, 'PENDING');
+  });
+});
+
+
+test('pause and immediate resume cannot replay queued or saved work', async () => {
+  process.env.JWT_SECRET = 'isolated-integration-secret';
+  const { pause, resume } = require('../../apps/api/dist/monitorService');
+  await withMonitor(async monitor => {
+    const queued = await seed({ monitorId: monitor.id });
+    const saved = await seed({ monitorId: monitor.id });
+    await saveScheduled(saved, 'DOWN');
+    await pause(monitor.id, monitor.userId);
+    await resume(monitor.id, monitor.userId);
+    await application().drainMonitor(monitor.id);
+    assert.equal((await prisma.pendingCheck.findUniqueOrThrow({ where: { id: queued.id } })).outcome, 'CANCELLED');
+    assert.equal((await prisma.check.findUniqueOrThrow({ where: { executionId: saved.id } })).applicationState, 'SKIPPED');
+    assert.equal((await prisma.monitor.findUniqueOrThrow({ where: { id: monitor.id } })).status, 'PENDING');
   });
 });

@@ -10,7 +10,10 @@ type PersistParams = {
 export async function persistResult(params: PersistParams) {
   const { executionId, monitorId, checkStatus, statusCode, responseTime, error, failureReason } = params;
   return prisma.$transaction(async tx => {
-    await tx.$queryRaw`SELECT id FROM "Monitor" WHERE id = ${monitorId} FOR UPDATE`;
+    const locked = await tx.$queryRaw<{ active: boolean }[]>`
+      SELECT active FROM "Monitor" WHERE id = ${monitorId} FOR UPDATE
+    `;
+    if (!locked.length) throw new Error('Monitor no longer exists');
     const rows = await tx.$queryRaw<(import('database').PendingCheck & { expired: boolean })[]>`
       SELECT *, "applicationDeadline" <= clock_timestamp() AS expired FROM "PendingCheck" WHERE id = ${executionId} FOR UPDATE
     `;
@@ -21,6 +24,12 @@ export async function persistResult(params: PersistParams) {
     const existing = await tx.check.findUnique({ where: { executionId } });
     if (existing && existing.monitorId !== monitorId) throw new Error('Execution monitor mismatch');
     if (existing) return false;
+    if (!locked[0].active) {
+      if (execution && execution.outcome === null) await tx.pendingCheck.update({
+        where: { id: executionId }, data: { outcome: 'CANCELLED', completedAt: new Date(), applicationState: 'SKIPPED' },
+      });
+      return false;
+    }
     const skipped = !!execution && (execution.expired || (execution.outcome !== null && execution.outcome !== 'COMPLETED') || execution.applicationState !== 'PENDING');
     const check = await tx.check.create({ data: {
       executionId, monitorId, status: checkStatus, statusCode, responseTime, error, failureReason,
