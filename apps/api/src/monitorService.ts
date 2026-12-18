@@ -76,7 +76,16 @@ export async function update(monitorId: string, userId: string, data: Partial<Cr
 
 export async function remove(monitorId: string, userId: string) {
   await findOwned(monitorId, userId);
-  await prisma.monitor.delete({ where: { id: monitorId } });
+  await prisma.$transaction(async tx => {
+    await tx.monitor.delete({ where: { id: monitorId } });
+    await tx.pendingCheck.updateMany({ where: { monitorId, outcome: null },
+      data: { outcome: 'CANCELLED', completedAt: new Date(), applicationState: 'SKIPPED' } });
+    await tx.pendingCheck.updateMany({ where: { monitorId, applicationState: 'PENDING' },
+      data: { applicationState: 'SKIPPED' } });
+    await tx.$executeRaw`
+      DELETE FROM "PendingAlert" WHERE payload->>'monitorId' = ${monitorId} AND "publishedAt" IS NULL
+    `;
+  });
 }
 
 export async function pause(monitorId: string, userId: string) {

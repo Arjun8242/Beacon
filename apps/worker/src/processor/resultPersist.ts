@@ -13,7 +13,7 @@ export async function persistResult(params: PersistParams) {
     const locked = await tx.$queryRaw<{ active: boolean; configVersion: number; url: string }[]>`
       SELECT active, "configVersion", url FROM "Monitor" WHERE id = ${monitorId} FOR UPDATE
     `;
-    if (!locked.length) throw new Error('Monitor no longer exists');
+    if (!locked.length) return false;
     const rows = await tx.$queryRaw<(import('database').PendingCheck & { expired: boolean })[]>`
       SELECT *, "applicationDeadline" <= clock_timestamp() AS expired FROM "PendingCheck" WHERE id = ${executionId} FOR UPDATE
     `;

@@ -930,3 +930,51 @@ test('name edits keep the version and fresh scheduler work uses the new version'
     assert.equal(pending.url, changed.url);
   });
 });
+
+
+test('deleting a monitor cancels queued work and retains its execution ledger', async () => {
+  const { remove } = require('../../apps/api/dist/monitorService');
+  const { processCheck } = require('../../apps/worker/dist/processor/processCheck');
+  await withMonitor(async monitor => {
+    const queued = await seed({ monitorId: monitor.id });
+    const saved = await seed({ monitorId: monitor.id });
+    await saveScheduled(saved, 'DOWN');
+    await remove(monitor.id, monitor.userId);
+    let probes = 0;
+    await processCheck({ id: queued.id, data: { checkId: queued.id, monitorId: monitor.id, url: monitor.url } },
+      async () => { probes++; throw new Error('deleted monitor must not probe'); });
+    assert.equal(probes, 0);
+    assert.equal((await prisma.pendingCheck.findUniqueOrThrow({ where: { id: queued.id } })).outcome, 'CANCELLED');
+    assert.equal((await prisma.pendingCheck.findUniqueOrThrow({ where: { id: saved.id } })).applicationState, 'SKIPPED');
+    assert.equal(await prisma.check.count({ where: { monitorId: monitor.id } }), 0);
+    assert.equal(await prisma.incident.count({ where: { monitorId: monitor.id } }), 0);
+  });
+});
+
+test('deletion during a probe cannot save a result or retry forever', async () => {
+  const { remove } = require('../../apps/api/dist/monitorService');
+  const { processCheck } = require('../../apps/worker/dist/processor/processCheck');
+  await withMonitor(async monitor => {
+    const execution = await seed({ monitorId: monitor.id });
+    await processCheck({ id: execution.id, data: { checkId: execution.id, monitorId: monitor.id, url: monitor.url } }, async () => {
+      await remove(monitor.id, monitor.userId);
+      return { checkStatus: 'DOWN', statusCode: 503, responseTime: 10, error: null, failureReason: null };
+    });
+    assert.equal(await prisma.check.count({ where: { monitorId: monitor.id } }), 0);
+    assert.equal((await prisma.pendingCheck.findUniqueOrThrow({ where: { id: execution.id } })).outcome, 'CANCELLED');
+    assert.equal(await prisma.pendingAlert.count(), 0);
+  });
+});
+
+
+test('deletion discards unpublished alerts for the removed monitor', async () => {
+  const { remove } = require('../../apps/api/dist/monitorService');
+  await withMonitor(async (monitor, persist) => {
+    for (let i = 0; i < 3; i++) await persist({ checkStatus: 'DOWN' });
+    assert.equal(await prisma.pendingAlert.count(), 1);
+    await remove(monitor.id, monitor.userId);
+    assert.equal(await prisma.pendingAlert.count(), 0);
+    assert.equal(await prisma.incident.count({ where: { monitorId: monitor.id } }), 0);
+    assert.equal(await prisma.check.count({ where: { monitorId: monitor.id } }), 0);
+  });
+});
