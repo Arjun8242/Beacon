@@ -40,8 +40,11 @@ model Monitor {
   method           String        @default("GET")
   interval         Int           @default(60)
   active           Boolean       @default(true)
+  configVersion    Int           @default(1)
   status           MonitorStatus @default(PENDING)
   lastCheckedAt    DateTime?
+  consecutiveFailures Int       @default(0)
+  lastAppliedScheduledAt DateTime?
   latestResponseTime Int?     
   nextCheckAt      DateTime      @default(now())
   createdAt        DateTime      @default(now())
@@ -55,6 +58,7 @@ model Monitor {
 }
 
 model Check {
+  executionId  String?     @unique
   id           String      @id @default(uuid())
   monitorId    String
   monitor      Monitor     @relation(fields: [monitorId], references: [id], onDelete: Cascade)
@@ -64,6 +68,8 @@ model Check {
   error        String?
   failureReason String?  
   checkedAt    DateTime    @default(now())
+  appliedAt    DateTime?
+  applicationState String @default("PENDING")
 
   @@index([monitorId, checkedAt])
 }
@@ -101,9 +107,11 @@ model PendingCheck {
   id        String   @id @default(uuid())
   monitorId String
   url       String
+  method    String @default("GET")
   claimedAt DateTime @default(now())
   scheduledAt DateTime?
   intervalSeconds Int?
+  configVersion Int @default(1)
   missedSlots BigInt @default(0)
   leaseToken String?
   leaseUntil DateTime?
@@ -112,7 +120,20 @@ model PendingCheck {
   completedAt DateTime?
   outcome String?
   reconcileAfter DateTime @default(now())
+  applicationDeadline DateTime @default(dbgenerated("(CURRENT_TIMESTAMP + interval '5 minutes')"))
+  applicationState String @default("PENDING")
 
   @@index([outcome, reconcileAfter])
+  @@index([monitorId, scheduledAt])
 }
 
+
+model PendingAlert {
+  id          String   @id @default(uuid())
+  executionId String   @unique
+  payload     Json
+  createdAt   DateTime @default(now())
+  publishedAt DateTime?
+
+  @@index([publishedAt, createdAt])
+}

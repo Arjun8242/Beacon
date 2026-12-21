@@ -1,91 +1,39 @@
-import { prisma } from 'database';
-import { CheckStatus, FailureReason, CONFIRM_DOWN_THRESHOLD } from 'shared';
-import { addAlertNotificationJob } from 'queue';
-import { incrementFailures, resetFailures } from '../cache/failureCounter';
-import { setStatusCache } from '../cache/statusCache';
+import type { Prisma } from 'database';
+import { CheckStatus, CONFIRM_DOWN_THRESHOLD, type AlertNotificationJob } from 'shared';
 
 type IncidentParams = {
   monitorId: string;
   checkStatus: CheckStatus;
-  failureReason: FailureReason | null;
+  failureReason: string | null;
+  failureCount: number;
 };
 
-export async function detectIncident(params: IncidentParams): Promise<void> {
-  const { monitorId, checkStatus, failureReason } = params;
+// The caller holds the monitor lock and commits the returned alert with the result.
+export async function detectIncident(tx: Prisma.TransactionClient, params: IncidentParams): Promise<AlertNotificationJob | null> {
+  const { monitorId, checkStatus, failureReason, failureCount } = params;
+  if (checkStatus !== CheckStatus.UP && failureCount < CONFIRM_DOWN_THRESHOLD) return null;
 
-  // Always update the fast-read status cache
-  await setStatusCache(monitorId, checkStatus);
-
+  const open = await tx.incident.findFirst({
+    where: { monitorId, resolvedAt: null }, include: { monitor: true },
+  });
   if (checkStatus === CheckStatus.UP) {
-    // Reset failure counter on recovery
-    await resetFailures(monitorId);
-
-    // Resolve any open incident
-    const openIncident = await prisma.incident.findFirst({
-      where: { monitorId, resolvedAt: null },
-      include: { monitor: true },
+    if (!open) return null;
+    const resolvedAt = new Date();
+    await tx.incident.update({
+      where: { id: open.id },
+      data: { resolvedAt, durationSeconds: Math.max(0, Math.floor((resolvedAt.getTime() - open.startedAt.getTime()) / 1000)) },
     });
-
-    if (openIncident) {
-      const resolvedAt = new Date();
-      const durationSeconds = Math.floor(
-        (resolvedAt.getTime() - openIncident.startedAt.getTime()) / 1000,
-      );
-      await prisma.incident.update({
-        where: { id: openIncident.id },
-        data: { resolvedAt, durationSeconds },
-      });
-
-      console.log(JSON.stringify({
-        event: 'incident_resolved',
-        monitorId,
-        incidentId: openIncident.id,
-        durationSeconds,
-      }));
-
-      await addAlertNotificationJob({
-        incidentId: openIncident.id,
-        monitorId: openIncident.monitorId,
-        monitorName: openIncident.monitor?.name ?? '',
-        url: openIncident.monitor?.url ?? '',
-        eventType: 'RESOLVED',
-        startedAt: openIncident.startedAt,
-        resolvedAt,
-      });
-    }
-  } else {
-    // Non-UP: increment failure counter
-    const failureCount = await incrementFailures(monitorId);
-
-    // Open a new incident only when the threshold is crossed and no incident is open
-    if (failureCount >= CONFIRM_DOWN_THRESHOLD) {
-      const existingIncident = await prisma.incident.findFirst({
-        where: { monitorId, resolvedAt: null },
-      });
-
-      if (!existingIncident) {
-        const incident = await prisma.incident.create({
-          data: { monitorId, failureReason },
-          include: { monitor: true },
-        });
-
-        console.log(JSON.stringify({
-          event: 'incident_opened',
-          monitorId,
-          incidentId: incident.id,
-          failureCount,
-          failureReason,
-        }));
-
-        await addAlertNotificationJob({
-          incidentId: incident.id,
-          monitorId: incident.monitorId,
-          monitorName: incident.monitor?.name ?? '',
-          url: incident.monitor?.url ?? '',
-          eventType: 'OPEN',
-          startedAt: incident.startedAt,
-        });
-      }
-    }
+    return {
+      incidentId: open.id, monitorId, monitorName: open.monitor.name, url: open.monitor.url,
+      eventType: 'RESOLVED', startedAt: open.startedAt, resolvedAt,
+    };
   }
+  if (open) return null;
+  const incident = await tx.incident.create({
+    data: { monitorId, failureReason }, include: { monitor: true },
+  });
+  return {
+    incidentId: incident.id, monitorId, monitorName: incident.monitor.name, url: incident.monitor.url,
+    eventType: 'OPEN', startedAt: incident.startedAt,
+  };
 }

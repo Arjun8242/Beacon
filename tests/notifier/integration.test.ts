@@ -2,11 +2,11 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { detectIncident } from '../../apps/worker/src/processor/incidentDetect';
 import { processAlertJob } from '../../apps/notifier/src/processors/alertProcessor';
 import { CheckStatus, CONFIRM_DOWN_THRESHOLD, type AlertNotificationJob } from 'shared';
-import { prisma } from 'database';
+import { prisma, type Prisma } from 'database';
 import { addAlertNotificationJob, redisConnection } from 'queue';
 import { sendEmail } from '../../apps/notifier/src/channels/email';
-import { incrementFailures, resetFailures } from '../../apps/worker/src/cache/failureCounter';
-import { setStatusCache } from '../../apps/worker/src/cache/statusCache';
+
+
 
 vi.mock('database', () => ({
   prisma: {
@@ -38,19 +38,15 @@ vi.mock('../../apps/notifier/src/channels/email', () => ({
   sendEmail: vi.fn().mockResolvedValue({ id: 'msg-mock-1' }),
 }));
 
-vi.mock('../../apps/worker/src/cache/failureCounter', () => ({
-  incrementFailures: vi.fn(),
-  resetFailures: vi.fn(),
-}));
-
-vi.mock('../../apps/worker/src/cache/statusCache', () => ({
-  setStatusCache: vi.fn(),
-}));
-
-describe('End-to-End Incident Alert Flow (Integration)', () => {
+describe('Incident notification payload compatibility (mocked)', () => {
   const monitorId = 'mon-e2e-1';
   const incidentId = 'inc-e2e-1';
   const startedAt = new Date();
+  let failureCount = 0;
+  async function detectAndQueue(params: { monitorId: string; checkStatus: CheckStatus; failureReason: string | null }) {
+    const alert = await detectIncident(prisma as unknown as Prisma.TransactionClient, { ...params, failureCount });
+    if (alert) await addAlertNotificationJob(alert);
+  }
 
   beforeEach(() => {
     vi.clearAllMocks();
@@ -77,16 +73,16 @@ describe('End-to-End Incident Alert Flow (Integration)', () => {
     const consoleSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
 
     // ─── Step 1: Transition HEALTHY -> DETECTING (Failures 1 and 2 below threshold = 3) ───
-    vi.mocked(incrementFailures).mockResolvedValueOnce(1);
-    await detectIncident({ monitorId, checkStatus: CheckStatus.DOWN, failureReason: 'Connection refused' });
+    failureCount = 1;
+    await detectAndQueue({ monitorId, checkStatus: CheckStatus.DOWN, failureReason: 'Connection refused' });
     expect(addAlertNotificationJob).not.toHaveBeenCalled();
 
-    vi.mocked(incrementFailures).mockResolvedValueOnce(2);
-    await detectIncident({ monitorId, checkStatus: CheckStatus.DOWN, failureReason: 'Connection refused' });
+    failureCount = 2;
+    await detectAndQueue({ monitorId, checkStatus: CheckStatus.DOWN, failureReason: 'Connection refused' });
     expect(addAlertNotificationJob).not.toHaveBeenCalled();
 
     // ─── Step 2: DETECTING -> INCIDENT OPEN (Failure 3 reaches threshold) ───
-    vi.mocked(incrementFailures).mockResolvedValueOnce(CONFIRM_DOWN_THRESHOLD);
+    failureCount = CONFIRM_DOWN_THRESHOLD;
     vi.mocked(prisma.incident.findFirst).mockResolvedValueOnce(null); // No open incident yet
     vi.mocked(prisma.incident.create).mockResolvedValueOnce({
       id: incidentId,
@@ -95,7 +91,7 @@ describe('End-to-End Incident Alert Flow (Integration)', () => {
       monitor: { name: 'Payment Service', url: 'https://payment.example.com' },
     } as any);
 
-    await detectIncident({ monitorId, checkStatus: CheckStatus.DOWN, failureReason: 'Connection refused' });
+    await detectAndQueue({ monitorId, checkStatus: CheckStatus.DOWN, failureReason: 'Connection refused' });
 
     // Verify producer enqueued OPEN notification job
     expect(addAlertNotificationJob).toHaveBeenCalledTimes(1);
@@ -128,10 +124,10 @@ describe('End-to-End Incident Alert Flow (Integration)', () => {
     expect(sendEmail).toHaveBeenCalledTimes(1);
 
     // ─── Step 4: Subsequent failure checks while incident is already open ───
-    vi.mocked(incrementFailures).mockResolvedValueOnce(4);
+    failureCount = 4;
     vi.mocked(prisma.incident.findFirst).mockResolvedValueOnce({ id: incidentId } as any); // Incident open
 
-    await detectIncident({ monitorId, checkStatus: CheckStatus.DOWN, failureReason: 'Connection refused' });
+    await detectAndQueue({ monitorId, checkStatus: CheckStatus.DOWN, failureReason: 'Connection refused' });
 
     // No additional job enqueued
     expect(addAlertNotificationJob).toHaveBeenCalledTimes(1);
@@ -144,7 +140,7 @@ describe('End-to-End Incident Alert Flow (Integration)', () => {
       monitor: { name: 'Payment Service', url: 'https://payment.example.com' },
     } as any);
 
-    await detectIncident({ monitorId, checkStatus: CheckStatus.UP, failureReason: null });
+    await detectAndQueue({ monitorId, checkStatus: CheckStatus.UP, failureReason: null });
 
     // Verify producer enqueued RESOLVED notification job
     expect(addAlertNotificationJob).toHaveBeenCalledTimes(2);

@@ -12,40 +12,24 @@ import './config/env';
 import { Worker, UnrecoverableError } from 'bullmq';
 import { redisConnection, QUEUE_NAMES } from 'queue';
 import { prisma } from 'database';
-import { MonitorCheckJobSchema, type MonitorCheckJob } from 'shared';
+import { type MonitorCheckJob } from 'shared';
 import { env } from './config/env';
-import { startExecution, finishExecution } from './processor/execution';
-import { runCheck } from './processor/checkRunner';
-import { persistResult } from './processor/resultPersist';
-import { detectIncident } from './processor/incidentDetect';
+import { finishExecution } from './processor/execution';
+import { processCheck } from './processor/processCheck';
+import { recoverApplications } from './processor/application';
+import { drainPendingAlerts } from './processor/alertOutbox';
 
-const worker = new Worker<MonitorCheckJob>(
-  QUEUE_NAMES.MONITOR_CHECKS,
-  async (job) => {
-    const parsed = MonitorCheckJobSchema.safeParse(job.data);
-    if (!parsed.success) throw new UnrecoverableError('Invalid monitor check payload');
-    const { checkId, monitorId, url } = parsed.data;
-    if (checkId && !await startExecution(checkId)) return;
+const worker = new Worker<MonitorCheckJob>(QUEUE_NAMES.MONITOR_CHECKS, job => processCheck(job), {
+  connection: redisConnection,
+  concurrency: env.WORKER_CONCURRENCY,
+});
 
-    const result = await runCheck(url);
-    await persistResult({ monitorId, ...result });
-    await detectIncident({ monitorId, checkStatus: result.checkStatus, failureReason: result.failureReason });
-
-    if (checkId) await finishExecution(checkId, 'COMPLETED');
-    console.log(JSON.stringify({
-      event: 'check_complete',
-      monitorId,
-      status: result.checkStatus,
-      statusCode: result.statusCode,
-      responseTime: result.responseTime,
-      failureReason: result.failureReason,
-    }));
-  },
-  {
-    connection: redisConnection,
-    concurrency: env.WORKER_CONCURRENCY,
-  }
-);
+const publishAlerts = () => drainPendingAlerts().catch(error => console.error('Alert publication failed:', error));
+const recoverResults = () => recoverApplications().catch(error => console.error('Application recovery failed:', error));
+void recoverResults();
+setInterval(recoverResults, 5000);
+void publishAlerts();
+setInterval(publishAlerts, 5000);
 
 worker.on('failed', async (job, err) => {
   const maxAttempts = job?.opts?.attempts ?? 3;

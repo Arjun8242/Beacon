@@ -45,7 +45,7 @@ const blockedPorts = new Set([
   6566, 6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080,
 ]);
 
-export async function probeStatus(rawUrl: string, signal: AbortSignal): Promise<number> {
+export async function probeStatus(rawUrl: string, signal: AbortSignal, method: 'GET' | 'HEAD' = 'GET'): Promise<number> {
   const url = new URL(rawUrl);
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) {
     throw new Error('Expected an HTTP(S) monitor URL without credentials');
@@ -58,11 +58,13 @@ export async function probeStatus(rawUrl: string, signal: AbortSignal): Promise<
 
   const transport = url.protocol === 'https:' ? https : http;
   return new Promise((resolve, reject) => {
-    const request = transport.get(url, { agent: false, lookup: publicLookup, signal }, response => {
-      resolve(response.statusCode!);
+    const request = transport.request(url, { agent: false, lookup: publicLookup, signal, method }, response => {
+      const status = response.statusCode!;
       response.destroy();
+      resolve(status);
     });
     request.on('error', reject);
     request.on('close', () => reject(new Error('Connection closed before response')));
+    request.end();
   });
 }

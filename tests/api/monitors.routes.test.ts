@@ -11,6 +11,9 @@ vi.mock('database', () => ({
       update: vi.fn(),
       delete: vi.fn(),
     },
+    pendingCheck: { updateMany: vi.fn() },
+    check: { updateMany: vi.fn() },
+    $executeRaw: vi.fn(),
     $queryRaw: vi.fn(),
     $transaction: vi.fn(async args => typeof args === 'function' ? args(prisma) : Promise.all(args)),
   },
@@ -149,7 +152,7 @@ describe('monitor routes', () => {
 
     expect(response.status).toBe(200);
     expect(prisma.monitor.update).toHaveBeenCalledWith(
-      expect.objectContaining({ data: { interval: 120 } })
+      expect.objectContaining({ data: { interval: 120, configVersion: { increment: 1 } } })
     );
   });
 

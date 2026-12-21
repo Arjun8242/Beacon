@@ -56,28 +56,47 @@ export async function getById(monitorId: string, userId: string) {
 export async function update(monitorId: string, userId: string, data: Partial<CreateMonitorDTO>) {
   await findOwned(monitorId, userId);
 
-  // Only allow updating name, url, interval
+  // Only allow updating name, url, interval, method
   const allowedFields: Partial<CreateMonitorDTO> = {};
   if (data.name !== undefined) allowedFields.name = data.name;
   if (data.url !== undefined) allowedFields.url = data.url;
+  if (data.method !== undefined) allowedFields.method = data.method;
   if (data.interval !== undefined) allowedFields.interval = data.interval;
 
-  return prisma.monitor.update({
-    where: { id: monitorId },
-    data: allowedFields,
+  if (data.url === undefined && data.interval === undefined && data.method === undefined) return prisma.monitor.update({
+    where: { id: monitorId }, data: allowedFields,
+  });
+  return prisma.$transaction(async tx => {
+    const monitor = await tx.monitor.update({ where: { id: monitorId }, data: {
+      ...allowedFields, configVersion: { increment: 1 },
+    } });
+    await cancelPending(tx, monitorId);
+    return monitor;
   });
 }
 
 export async function remove(monitorId: string, userId: string) {
   await findOwned(monitorId, userId);
-  await prisma.monitor.delete({ where: { id: monitorId } });
+  await prisma.$transaction(async tx => {
+    await tx.monitor.delete({ where: { id: monitorId } });
+    await tx.pendingCheck.updateMany({ where: { monitorId, outcome: null },
+      data: { outcome: 'CANCELLED', completedAt: new Date(), applicationState: 'SKIPPED' } });
+    await tx.pendingCheck.updateMany({ where: { monitorId, applicationState: 'PENDING' },
+      data: { applicationState: 'SKIPPED' } });
+    await tx.$executeRaw`
+      DELETE FROM "PendingAlert" WHERE payload->>'monitorId' = ${monitorId} AND "publishedAt" IS NULL
+    `;
+  });
 }
 
 export async function pause(monitorId: string, userId: string) {
   await findOwned(monitorId, userId);
-  return prisma.monitor.update({
-    where: { id: monitorId },
-    data: { active: false, status: MonitorStatus.PAUSED },
+  return prisma.$transaction(async tx => {
+    const monitor = await tx.monitor.update({
+      where: { id: monitorId }, data: { active: false, status: MonitorStatus.PAUSED, configVersion: { increment: 1 } },
+    });
+    await cancelPending(tx, monitorId);
+    return monitor;
   });
 }
 
@@ -85,6 +104,18 @@ export async function resume(monitorId: string, userId: string) {
   await findOwned(monitorId, userId);
   return prisma.monitor.update({
     where: { id: monitorId },
-    data: { active: true, status: MonitorStatus.PENDING },
+    data: { active: true, status: MonitorStatus.PENDING, configVersion: { increment: 1 } },
   });
+}
+
+
+async function cancelPending(tx: Parameters<Parameters<typeof prisma.$transaction>[0]>[0], monitorId: string) {
+  await tx.pendingCheck.updateMany({ where: { monitorId, applicationState: 'PENDING' },
+    data: { applicationState: 'SKIPPED' } });
+  await tx.$executeRaw`
+    UPDATE "PendingCheck" SET outcome = 'CANCELLED', "completedAt" = NOW()
+    WHERE "monitorId" = ${monitorId} AND "applicationState" = 'SKIPPED' AND outcome IS NULL
+  `;
+  await tx.check.updateMany({ where: { monitorId, applicationState: 'PENDING' },
+    data: { applicationState: 'SKIPPED' } });
 }
