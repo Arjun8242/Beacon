@@ -408,6 +408,41 @@ test('the execution identity migration preserves legacy history', async () => {
 });
 
 
+test('open incident migration rejects duplicate history and enforces uniqueness', async () => {
+  const { readFile } = require('node:fs/promises');
+  const migration = await readFile(path.join(root,
+    'packages/database/prisma/migrations/20261221010000_one_open_incident/migration.sql'), 'utf8');
+  const schema = 'incident_migration_test';
+  const setup = `CREATE SCHEMA ${schema}; SET search_path TO ${schema};
+    CREATE TABLE "Incident" ("monitorId" text, "resolvedAt" timestamp);`;
+  try {
+    await docker('exec', postgresName, 'psql', '-U', 'postgres', '-v', 'ON_ERROR_STOP=1', '-c',
+      setup + ` INSERT INTO "Incident" VALUES ('monitor', NULL), ('monitor', '2026-01-01');`);
+    await docker('exec', postgresName, 'psql', '-U', 'postgres', '-v', 'ON_ERROR_STOP=1', '-c',
+      `SET search_path TO ${schema}; ` + migration);
+    await assert.rejects(docker('exec', postgresName, 'psql', '-U', 'postgres', '-v', 'ON_ERROR_STOP=1', '-c',
+      `INSERT INTO ${schema}."Incident" VALUES ('monitor', NULL)`), /duplicate key/);
+  } finally { await docker('exec', postgresName, 'psql', '-U', 'postgres', '-c', `DROP SCHEMA IF EXISTS ${schema} CASCADE`); }
+  try {
+    await docker('exec', postgresName, 'psql', '-U', 'postgres', '-v', 'ON_ERROR_STOP=1', '-c',
+      setup + ` INSERT INTO "Incident" VALUES ('monitor', NULL), ('monitor', NULL);`);
+    await assert.rejects(docker('exec', postgresName, 'psql', '-U', 'postgres', '-v', 'ON_ERROR_STOP=1', '-c',
+      `SET search_path TO ${schema}; ` + migration), /Duplicate open incidents/);
+    assert.equal(await docker('exec', postgresName, 'psql', '-U', 'postgres', '-At', '-c',
+      `SELECT count(*) FROM ${schema}."Incident"`), '2');
+  } finally { await docker('exec', postgresName, 'psql', '-U', 'postgres', '-c', `DROP SCHEMA IF EXISTS ${schema} CASCADE`); }
+});
+
+test('concurrent distinct failures open one incident and one alert', async () => {
+  await withMonitor(async (monitor, persist) => {
+    await persist({ checkStatus: 'DOWN' });
+    await persist({ checkStatus: 'DOWN' });
+    assert.equal(await prisma.incident.count({ where: { monitorId: monitor.id } }), 0);
+    await Promise.all(Array.from({ length: 6 }, () => persist({ checkStatus: 'DOWN' })));
+    assert.equal(await prisma.incident.count({ where: { monitorId: monitor.id, resolvedAt: null } }), 1);
+    assert.equal(await prisma.pendingAlert.count(), 1);
+  });
+});
 test('ten duplicate failures apply the incident transition and completion once', { timeout: 30000 }, async () => {
   await withMonitor(async (monitor, persist) => {
     await persist({ checkStatus: 'DOWN' });

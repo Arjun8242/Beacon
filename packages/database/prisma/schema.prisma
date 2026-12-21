@@ -84,6 +84,7 @@ model Incident {
   durationSeconds Int?
   createdAt       DateTime  @default(now())
 
+  // Open incidents are unique per monitor through a partial SQL index.
   @@index([monitorId, startedAt])
 }
 
